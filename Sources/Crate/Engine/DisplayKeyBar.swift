@@ -11,11 +11,22 @@ import UIKit
 ///
 /// A key goes down when touched and up when released, as a physical key does,
 /// so the guest repeats a held key and a game sees it held.
+///
+/// The console has the same row where SwiftTerm's can't go: below the fold,
+/// with iPhone Duo folded like a laptop (ConsoleView). There it has no Super,
+/// its symbols are text (`onSymbol`), and its Ctrl is the terminal's
+/// (`onControlLatch`).
 final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
     /// A key went down or came up.
     var onKey: ((UInt16, Bool) -> Void)?
     /// The keyboard should go away.
     var onDismiss: (() -> Void)?
+    /// The console's row: a symbol key's text, for its terminal to type. Nil
+    /// on the VM's screen, where the symbols are keystrokes like the rest.
+    var onSymbol: ((String) -> Void)?
+    /// The console's row: Ctrl was latched or let go. Its terminal applies
+    /// Ctrl to the next key typed itself, and says when it has (`unlatch`).
+    var onControlLatch: ((Bool) -> Void)?
 
     /// Ctrl and Super, each latched by its key until the next key press uses
     /// it, from this row or the keyboard: Ctrl then "c" is Ctrl-C either way.
@@ -25,6 +36,9 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
         didSet {
             controlButton.isSelected = latched.contains(Self.control)
             superButton.isSelected = latched.contains(Self.superKey)
+            if latched.contains(Self.control) != oldValue.contains(Self.control) {
+                onControlLatch?(latched.contains(Self.control))
+            }
         }
     }
 
@@ -36,6 +50,8 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
         /// Key codes pressed in order and released in reverse; nil for a key
         /// that isn't a keystroke (Ctrl, Super, dismiss).
         let codes: [UInt16]?
+        /// What a symbol key types, for the console (`onSymbol`).
+        var text: String?
     }
 
     private var leading: [Key] = []
@@ -47,12 +63,17 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
     /// What each held button pressed, so its release undoes exactly that.
     private var held: [ObjectIdentifier: [UInt16]] = [:]
     private var labelsAreNarrow = false
+    private let hasSuper: Bool
 
     var enableInputClicksWhenVisible: Bool { true }
 
-    init() {
-        let phone = UIDevice.current.userInterfaceIdiom == .phone
-        super.init(frame: CGRect(x: 0, y: 0, width: 320, height: phone ? 36 : 48), inputViewStyle: .keyboard)
+    /// The row's height: a key's, plus a margin above and below.
+    static var height: CGFloat { UIDevice.current.userInterfaceIdiom == .phone ? 36 : 48 }
+
+    /// `hasSuper` false for the console, where Super means nothing.
+    init(hasSuper: Bool = true) {
+        self.hasSuper = hasSuper
+        super.init(frame: CGRect(x: 0, y: 0, width: 320, height: Self.height), inputViewStyle: .keyboard)
         allowsSelfSizing = true
         build()
     }
@@ -68,15 +89,18 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
         // ⌘, because Command is what a hardware keyboard's Super arrives as.
         superButton = makeButton(title: nil, icon: "command", dark: true)
         superButton.addTarget(self, action: #selector(toggleLatch(_:)), for: .touchDown)
-        leading = [
-            key(title: "esc", dark: true, codes: [1]),
-            Key(button: controlButton, codes: nil),
-            Key(button: superButton, codes: nil),
-            key(icon: "arrow.right.to.line.compact", dark: true, codes: [15]),
-        ]
+        let escape = key(title: "esc", dark: true, codes: [1])
+        let tab = key(icon: "arrow.right.to.line.compact", dark: true, codes: [15])
+        escape.button.accessibilityLabel = "Escape"
+        tab.button.accessibilityLabel = "Tab"
+        leading = [escape, Key(button: controlButton, codes: nil)]
+            + (hasSuper ? [Key(button: superButton, codes: nil)] : [])
+            + [tab]
         symbols = ["~", "|", "/", "-"].compactMap { text in
             guard let stroke = LinuxKeys.stroke(for: Character(text)) else { return nil }
-            return key(title: text, dark: false, codes: stroke.shift ? [LinuxKeys.leftShift, stroke.code] : [stroke.code])
+            var symbol = key(title: text, dark: false, codes: stroke.shift ? [LinuxKeys.leftShift, stroke.code] : [stroke.code])
+            symbol.text = text
+            return symbol
         }
         // F1 to F10 are 59 to 68.
         functionKeys = (0..<10).map { index in
@@ -92,10 +116,8 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
             key(icon: "arrow.right", dark: false, codes: [106]),
             Key(button: dismiss, codes: nil),
         ]
-        leading[0].button.accessibilityLabel = "Escape"
         controlButton.accessibilityLabel = "Control"
         superButton.accessibilityLabel = "Super"
-        leading[3].button.accessibilityLabel = "Tab"
         for (key, name) in zip(trailing, ["Left", "Down", "Up", "Right"]) {
             key.button.accessibilityLabel = name
         }
@@ -112,9 +134,14 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
     }
 
     @objc private func press(_ sender: UIButton) {
-        guard let codes = (leading + symbols + functionKeys + trailing)
-            .first(where: { $0.button === sender })?.codes else { return }
+        guard let key = (leading + symbols + functionKeys + trailing).first(where: { $0.button === sender }),
+              let codes = key.codes else { return }
         UIDevice.current.playInputClick()
+        if let text = key.text, let onSymbol {
+            // The terminal applies a latched Ctrl to it, and lets go.
+            onSymbol(text)
+            return
+        }
         let pressed = takeModifiers() + codes
         held[ObjectIdentifier(sender)] = pressed
         for code in pressed { onKey?(code, true) }
@@ -145,6 +172,11 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
     func takeModifiers() -> [UInt16] {
         defer { latched = [] }
         return latched
+    }
+
+    /// Lets go of Ctrl: the console's terminal used it.
+    func unlatch() {
+        latched = []
     }
 
     /// Lets go of anything still held, as when the keyboard goes away

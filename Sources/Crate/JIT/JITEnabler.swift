@@ -31,6 +31,7 @@ extension JITSession {
         // The built-in helper may first download Apple's developer disk image.
         let timeout: Duration = method == .builtInStikJIT ? .seconds(300) : .seconds(120)
         guard await waitForDebugger(upTo: timeout) else {
+            authorizing = nil
             if let helperFailure {
                 fail("Built-in StikJIT didn't work: \(helperFailure)" + Self.hint(for: helperFailure))
             } else {

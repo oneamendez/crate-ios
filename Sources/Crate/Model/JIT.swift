@@ -35,6 +35,9 @@ enum SettingsKey {
     static let logsTrackMemory = "logs.trackMemory"
     /// Settings > Graphics: what runs the guests' Vulkan (VulkanDriver).
     static let vulkanDriver = "gpu.vulkanDriver"
+    /// The corner the full-screen VM menu's button was last dragged to
+    /// (MachineMenuButton).
+    static let menuCorner = "machine.menuCorner"
 
     /// Debug builds: pretend JIT is on (see `JITSession.previewOn`).
     static let previewJIT = "preview.jitOn"

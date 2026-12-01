@@ -33,6 +33,20 @@ final class MachineRunner {
     let console = ConsoleBridge()
     let display = DisplayBridge()
     private var machine: OpaquePointer?
+    /// What the VM was started from, to start it again when its guest
+    /// restarts (`stopped`).
+    private var current: (vm: Machine, region: crate_code_region)?
+    /// When the VM last started, and how many restarts in a row came within
+    /// `quickRestart` of a start: a guest that keeps restarting at once, as a
+    /// kernel that panics and reboots does, isn't started again after
+    /// `quickRestartLimit` of them.
+    private var startedAt = Date.distantPast
+    private var quickRestarts = 0
+    private static let quickRestart: TimeInterval = 30
+    private static let quickRestartLimit = 3
+    /// Stop was asked for while the machine was still being created, before
+    /// there was one to stop: it's stopped as soon as it's made.
+    private var stopRequested = false
     /// crate's memory in the log while the VM runs.
     private let memoryLog = MemoryLog()
     #if DEBUG
@@ -65,10 +79,25 @@ final class MachineRunner {
     /// guest's memory, so it happens off the main thread.
     func start(_ vm: Machine, region: crate_code_region) {
         guard !isRunning else { return }
+        quickRestarts = 0
+        launch(vm, region: region, restart: false)
+    }
+
+    /// `start`, and the guest's restarts: those go on with the same console,
+    /// as a serial line does across a reboot, its log included.
+    private func launch(_ vm: Machine, region: crate_code_region, restart: Bool) {
+        stopRequested = false
         if let old = machine {
+            // Nothing may reach it once it's freed: the screen's touches and
+            // typing go through the bridges.
+            console.detach()
+            display.detach()
             crate_machine_free(old)
             machine = nil
         }
+        // Set before the checks, so a VM that can't start shows why on its
+        // screen (MachineScreen shows this runner's phase only for its VM).
+        machineID = vm.id
         let files = GuestFiles(for: vm)
         if !files.missing.isEmpty {
             phase = .failed("\(vm.name)'s files aren't on this iPhone yet (\(files.missing.joined(separator: ", "))).")
@@ -81,8 +110,9 @@ final class MachineRunner {
             return
         }
         phase = .starting
-        machineID = vm.id
-        console.reset()
+        current = (vm, region)
+        startedAt = .now
+        if !restart { console.reset() }
         display.reset()
         let settings = Settings(vm: vm, files: files, display: display)
         AppLog.write("vm: starting \(vm.name): \(settings.cpus) CPUs, \(settings.memoryMiB) MiB, "
@@ -95,6 +125,12 @@ final class MachineRunner {
             let result = Self.create(settings, region: region, console: console, display: display, context: context)
             await MainActor.run {
                 switch result {
+                case .success(let made) where self.stopRequested:
+                    // Stopped while it was being made: it never starts.
+                    self.stopRequested = false
+                    crate_machine_free(made)
+                    AppLog.write("vm: stopped while it was being created")
+                    self.phase = .stopped("The VM was stopped.")
                 case .success(let made):
                     self.machine = made
                     console.attach(machine: made)
@@ -107,20 +143,40 @@ final class MachineRunner {
                         self.debugHooks.start(console: console, display: display)
                         #endif
                     } else {
-                        self.phase = .failed("crate couldn't start the VM: \(String(cString: crate_last_error())).")
+                        let error = String(cString: crate_last_error())
+                        // Made but not started: let go of it now, before
+                        // anything on the screen can reach it.
+                        console.detach()
+                        display.detach()
+                        crate_machine_free(made)
+                        self.machine = nil
+                        self.phase = .failed("crate couldn't start the VM: \(error).")
                     }
                 case .failure(let message):
                     AppLog.write("vm: \(message)")
-                    self.phase = .failed(message)
+                    // Stopped meanwhile, it goes back to Home rather than
+                    // saying why it couldn't start.
+                    self.phase = self.stopRequested ? .stopped("The VM was stopped.") : .failed(message)
+                    self.stopRequested = false
                 }
             }
         }
     }
 
     /// Stops the VM at once, as pulling the plug does: crate's virt board has
-    /// no power button yet to ask the guest to shut down.
+    /// no power button yet to ask the guest to shut down. While the machine
+    /// is still being made (starting, or starting again after its guest
+    /// restarted), it's stopped as soon as it's made.
+    ///
+    /// Stop wins over a restart the guest asked for at the same moment: the
+    /// machine then stops for good (`stopped`).
     func stop() {
-        guard let machine, isRunning else { return }
+        guard isRunning else { return }
+        stopRequested = true
+        guard let machine else {
+            AppLog.write("vm: stop asked for while the VM is being created")
+            return
+        }
         crate_machine_kill(machine)
     }
 
@@ -300,6 +356,21 @@ final class MachineRunner {
             crate_machine_free(machine)
             self.machine = nil
             AppLog.write("vm: freed, footprint \(MemoryReport().footprint >> 20) MiB")
+        }
+        // The guest asked to restart, as a reboot does: the same VM starts
+        // again, on the same screen. The old machine is freed first, so
+        // memory never holds two.
+        if reason == CRATE_STOP_RESET, let current, !stopRequested {
+            quickRestarts = Date.now.timeIntervalSince(startedAt) < Self.quickRestart ? quickRestarts + 1 : 0
+            if quickRestarts >= Self.quickRestartLimit {
+                AppLog.write("vm: restarted \(quickRestarts) times, each within \(Int(Self.quickRestart)) s of starting: not again")
+                phase = .failed("\(current.vm.name) kept restarting: \(quickRestarts) times, each within "
+                                + "\(Int(Self.quickRestart)) seconds of starting.")
+                return
+            }
+            AppLog.write("vm: starting again, as the guest asked")
+            launch(current.vm, region: current.region, restart: true)
+            return
         }
         phase = reason == CRATE_STOP_ERROR ? .failed(text) : .stopped(text)
     }

@@ -38,6 +38,9 @@ struct CrateApp: App {
         // code region is still attached.
         let jit = JITSession()
         jit.start()
+        #if DEBUG
+        if options.jitOverlay { jit.previewAuthorizing() }
+        #endif
         _jit = State(initialValue: jit)
     }
 
@@ -61,6 +64,8 @@ struct LaunchOptions {
     var samples = false
     /// The open Duo's tab column, on any device.
     var rail = false
+    /// Debug builds: the overlay JIT shows while its region is authorized.
+    var jitOverlay = false
 
     static func parse(_ arguments: [String]) -> LaunchOptions {
         var options = LaunchOptions()
@@ -74,6 +79,7 @@ struct LaunchOptions {
             case "--empty": options.empty = true
             case "--samples": options.samples = true
             case "--rail": options.rail = true
+            case "--jit-overlay": options.jitOverlay = true
             default: break
             }
         }

@@ -71,7 +71,10 @@ final class CrateJITHelper: NSObject, NSExtensionRequestHandling {
                 ddiPaths: ddiPaths,
                 configuration: configuration(request, log: log),
                 script: .legacy,
-                preparationProgress: { stage in log("prepare: \(stage)") },
+                preparationProgress: { stage in
+                    log("prepare: \(stage)")
+                    if case .ready = stage { announceAttaching() }
+                },
                 progress: { line in log(line) })
             return String(format: "attached, authorized and detached in %.1f s", Date.now.timeIntervalSince(started))
         }
@@ -79,6 +82,19 @@ final class CrateJITHelper: NSObject, NSExtensionRequestHandling {
         throw HelperError("this helper was built without StikJIT (Simulator builds have none)")
         #endif
     }
+
+    /// Attaching stops every thread of crate, its screen's included, so crate
+    /// is told just before (JITSession.attachingNotice) and given a moment to
+    /// put up its overlay while it still can. The device is ready: the attach
+    /// comes next.
+    private static func announceAttaching() {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             CFNotificationName(attachingNotice as CFString), nil, nil, true)
+        Thread.sleep(forTimeInterval: 0.15)
+    }
+
+    /// Shared with crate's JITSession.attachingNotice.
+    private static let attachingNotice = "com.amendez.crate.jit.attaching"
 
     private static func prepare(_ request: [AnyHashable: Any], log: @escaping (String) -> Void) throws -> String {
         #if canImport(StikJIT)

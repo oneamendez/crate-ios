@@ -27,15 +27,22 @@ struct DisplayView: UIViewRepresentable {
     /// Where in the view the picture goes, when not all of it is open: above
     /// the fold, with iPhone Duo half open like a laptop.
     var openRegion: CGRect?
+    /// Where the half below the fold starts, folded like that: the key bar
+    /// goes there (ScreenView.keysTop).
+    var keysTop: CGFloat?
 
     func makeUIView(context: Context) -> ScreenView {
         let view = ScreenView(bridge: bridge)
         view.onKeyboardHidden = { showsKeyboard = false }
         let hasPicture = $hasPicture
         // No screen is the VM stopping, which MachineScreen shows in place
-        // of this view.
+        // of this view, or starting again after its guest restarted: black
+        // until the new boot draws.
         bridge.connect(.app) { [weak view] image in
-            guard let image else { return }
+            guard let image else {
+                view?.clear()
+                return
+            }
             view?.show(image)
             if !hasPicture.wrappedValue { hasPicture.wrappedValue = true }
         }
@@ -46,6 +53,7 @@ struct DisplayView: UIViewRepresentable {
 
     func updateUIView(_ view: ScreenView, context: Context) {
         view.openRegion = openRegion
+        view.keysTop = keysTop
         if showsKeyboard, !view.isFirstResponder {
             view.becomeFirstResponder()
         } else if !showsKeyboard {
@@ -196,6 +204,13 @@ struct DisplayView: UIViewRepresentable {
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError() }
 
+        func clear() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            picture.contents = nil
+            CATransaction.commit()
+        }
+
         func show(_ image: CGImage) {
             let size = CGSize(width: image.width, height: image.height)
             CATransaction.begin()
@@ -239,6 +254,7 @@ struct DisplayView: UIViewRepresentable {
             CATransaction.setDisableActions(true)
             placePicture()
             CATransaction.commit()
+            placeFoldBar()
             if keyboardOverlap == 0 { fit() }
         }
 
@@ -482,6 +498,12 @@ struct DisplayView: UIViewRepresentable {
 
         /// A mouse's other buttons pressed aren't the left one held down, or a
         /// long press: they click as themselves, and nothing else sees them.
+        /// foldBar is a subview, so the gestures would see its keys' touches
+        /// too: a held key would right-click the guest, a slid one drag.
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            !(touch.view?.isDescendant(of: foldBar) ?? false)
+        }
+
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
             !primaryOnly.contains(recognizer) || event.buttonMask.isSubset(of: .primary)
         }
@@ -540,19 +562,62 @@ struct DisplayView: UIViewRepresentable {
         }
 
         /// Esc, Ctrl, Super, Tab, arrows and the rest, above the keyboard.
-        private lazy var keyBar: DisplayKeyBar = {
+        private lazy var accessoryBar = makeKeyBar()
+        /// The same, below the fold: iPhone Duo folded like a laptop gives the
+        /// keyboard the whole half below the fold, the keys at its foot, and
+        /// an input accessory goes above the keyboard, so above the fold, on
+        /// the VM's screen. This one is the view's own, at the top of the
+        /// keyboard's half, there while the keyboard is. Two bars, as the
+        /// input system lets go of an accessory in its own time.
+        private lazy var foldBar = makeKeyBar()
+        private var keyBar: DisplayKeyBar { keysTop == nil ? accessoryBar : foldBar }
+
+        private func makeKeyBar() -> DisplayKeyBar {
             let bar = DisplayKeyBar()
             bar.onKey = { [weak self] code, down in self?.bridge.key(code, down: down) }
             bar.onDismiss = { [weak self] in _ = self?.resignFirstResponder() }
             return bar
-        }()
+        }
 
-        override var inputAccessoryView: UIView? { keyBar }
+        /// See DisplayView.keysTop.
+        var keysTop: CGFloat? {
+            didSet {
+                guard keysTop != oldValue else { return }
+                if (keysTop == nil) != (oldValue == nil) {
+                    // Whatever the other bar holds lets go as it goes.
+                    (keysTop == nil ? foldBar : accessoryBar).releaseAll()
+                    if isFirstResponder { reloadInputViews() }
+                }
+                placeFoldBar()
+            }
+        }
+
+        override var inputAccessoryView: UIView? { keysTop == nil ? accessoryBar : nil }
+
+        /// foldBar where the half below the fold starts, while the keyboard
+        /// is up and the iPhone is folded like a laptop; away otherwise.
+        private func placeFoldBar() {
+            guard let keysTop, isFirstResponder else {
+                if foldBar.superview != nil { foldBar.removeFromSuperview() }
+                return
+            }
+            if foldBar.superview !== self { addSubview(foldBar) }
+            foldBar.frame = CGRect(x: bounds.minX, y: keysTop + 6, width: bounds.width, height: DisplayKeyBar.height)
+        }
+
+        @discardableResult
+        override func becomeFirstResponder() -> Bool {
+            let became = super.becomeFirstResponder()
+            placeFoldBar()
+            return became
+        }
 
         override func resignFirstResponder() -> Bool {
-            keyBar.releaseAll()
+            accessoryBar.releaseAll()
+            foldBar.releaseAll()
             let resigned = super.resignFirstResponder()
             if resigned { onKeyboardHidden?() }
+            placeFoldBar()
             return resigned
         }
 

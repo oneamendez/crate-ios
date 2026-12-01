@@ -66,6 +66,8 @@ struct RootView: View {
         }
         .readFoldSignals($fold)
         .environment(\.hasHinge, fold.hasHinge)
+        // The JIT badge over everything while the code region is authorized.
+        .background { JITClaimOverlayHost(jit: jit) }
         .fullScreenCover(item: $running) { machine in
             MachineScreen(machine: machine)
         }

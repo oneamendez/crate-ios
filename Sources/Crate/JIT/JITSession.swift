@@ -79,6 +79,39 @@ final class JITSession {
     /// Whether Built-in StikJIT has a pairing, for Settings' Set Up JIT row.
     private(set) var isPaired = PairingFile.exists
 
+    init() {
+        // The built-in helper's word that it's about to attach, which stops
+        // crate: the overlay goes up first (`attachingNoticed`).
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), observer,
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let session = Unmanaged<JITSession>.fromOpaque(observer).takeUnretainedValue()
+                DispatchQueue.main.async { MainActor.assumeIsolated { session.attachingNoticed() } }
+            },
+            Self.attachingNotice as CFString, nil, .deliverImmediately)
+    }
+
+    /// Posted by the built-in helper (CrateJITHelper) just before it attaches.
+    nonisolated static let attachingNotice = "com.amendez.crate.jit.attaching"
+
+    /// The helper is about to attach: the overlay goes up now, and stays
+    /// through the authorizing that follows (`check`). If neither comes, as
+    /// when the attach fails, it goes after a while.
+    private func attachingNoticed() {
+        guard isTurningOn, !isOn, authorizing == nil else { return }
+        AppLog.write("jit: the helper is about to attach")
+        authorizing = .inProgress
+        Task {
+            try? await Task.sleep(for: .seconds(10))
+            if authorizing == .inProgress, state != .checking {
+                AppLog.write("jit: no attach after the helper's notice; overlay down")
+                authorizing = nil
+            }
+        }
+    }
+
     /// Re-reads `isPaired` after Set Up JIT may have changed it.
     func pairingChanged() {
         isPaired = PairingFile.exists
@@ -92,16 +125,72 @@ final class JITSession {
 
     /// Reads the flags and, if a debugger is attached, claims the region. Once
     /// a region is claimed it stays for the launch, so this does nothing more.
+    ///
+    /// Authorizing the region stops crate on a breakpoint the debugger
+    /// answers, and the debugger pauses the whole process meanwhile, screen
+    /// included, for a second or two. So the overlay goes up first
+    /// (`authorizing`, JITClaimOverlay), and stays a moment after: iOS hands
+    /// over the touches made during the pause as crate resumes, and the
+    /// overlay takes them rather than whatever was under the finger.
     func check() async {
         if case .on = state { return }
         state = .checking
         let sizeMB = UserDefaults.standard.object(forKey: SettingsKey.codeRegionMB) as? Int ?? CodeRegion.standard
+        let prepared = await Task.detached(priority: .userInitiated) {
+            Self.prepare(sizeMB: sizeMB)
+        }.value
+        guard case .mapped(let mapped, let needsAuthorization) = prepared else {
+            if case .done(let state, let region) = prepared {
+                self.state = state
+                self.region = region
+            }
+            // Up since the helper's notice, for an attach that came to nothing.
+            authorizing = nil
+            return
+        }
+        if needsAuthorization, authorizing == nil {
+            authorizing = .inProgress
+            // On screen before the pause, which then keeps showing the last
+            // frame drawn: a few frames' time.
+            try? await Task.sleep(for: .milliseconds(100))
+        }
         let (state, region) = await Task.detached(priority: .userInitiated) {
-            Self.claim(sizeMB: sizeMB)
+            Self.finish(mapped, needsAuthorization: needsAuthorization)
         }.value
         self.state = state
         self.region = region
+        if needsAuthorization {
+            authorizing = .done(succeeded: region != nil)
+            try? await Task.sleep(for: .milliseconds(350))
+            authorizing = nil
+        }
     }
+
+    /// While the debugger authorizes the code region, and a moment after:
+    /// what JITClaimOverlay shows.
+    enum Authorizing: Equatable {
+        case inProgress
+        case done(succeeded: Bool)
+    }
+
+    /// Set here and by turnOn (JITEnabler), which takes it down when the
+    /// debugger never arrives.
+    var authorizing: Authorizing?
+
+    #if DEBUG
+    /// The `--jit-overlay` launch argument: the overlay, as a claim shows it,
+    /// for a look at it where nothing can authorize a region.
+    func previewAuthorizing() {
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            authorizing = .inProgress
+            try? await Task.sleep(for: .seconds(2))
+            authorizing = .done(succeeded: true)
+            try? await Task.sleep(for: .milliseconds(350))
+            authorizing = nil
+        }
+    }
+    #endif
 
     /// Whether a debugger is attached that can authorize the region: on iOS 26
     /// and later it has to still be there (traced), earlier CS_DEBUGGED is enough.
@@ -121,58 +210,74 @@ final class JITSession {
     /// finds it set knows the last one died there and doesn't try again.
     nonisolated private static let claimingKey = "jit.claiming"
 
-    nonisolated private static func claim(sizeMB: Int) -> (State, crate_code_region?) {
+    /// What claiming found before the step that needs the debugger: an end
+    /// (no JIT, or a failure), or a region mapped and ready to authorize.
+    private enum Prepared {
+        case done(State, crate_code_region?)
+        case mapped(crate_code_region, needsAuthorization: Bool)
+    }
+
+    /// Reads the flags and maps the region: quick, and nothing pauses.
+    nonisolated private static func prepare(sizeMB: Int) -> Prepared {
         var flags: UInt32 = 0
         guard crate_jit_cs_flags(&flags) else {
             AppLog.write("jit: csops failed, assuming no JIT")
-            return (.off(.noDebugger), nil)
+            return .done(.off(.noDebugger), nil)
         }
         let traced = crate_jit_traced()
         AppLog.write("jit: flags=\(String(flags, radix: 16)) debugged=\(flags & csDebugged != 0) "
                      + "eligible=\(flags & csGetTaskAllow != 0) traced=\(traced)")
         guard flags & csDebugged != 0 else {
-            return (.off(flags & csGetTaskAllow != 0 ? .noDebugger : .notEligible), nil)
+            return .done(.off(flags & csGetTaskAllow != 0 ? .noDebugger : .notEligible), nil)
         }
         let needsAuthorization: Bool
         if #available(iOS 26, *) { needsAuthorization = true } else { needsAuthorization = false }
         if needsAuthorization && !traced {
-            return (.off(.debuggerLeft), nil)
+            return .done(.off(.debuggerLeft), nil)
         }
 
         let defaults = UserDefaults.standard
         if defaults.bool(forKey: claimingKey) {
             defaults.set(false, forKey: claimingKey)
             AppLog.write("jit: the last launch died claiming its code region; not trying again")
-            return (.failed("crate closed while claiming its code region last time, so this launch skipped it. Turn JIT on again to retry."), nil)
+            return .done(.failed("crate closed while claiming its code region last time, so this launch skipped it. Turn JIT on again to retry."), nil)
         }
+        // Cleared when `finish` is done, or here if it isn't reached.
         defaults.set(true, forKey: claimingKey)
         defaults.synchronize()
-        defer {
-            defaults.set(false, forKey: claimingKey)
-        }
 
-        let started = Date.now
         var region = crate_code_region()
         // Below 64 GiB iOS sometimes leaves no gap of the size chosen; less
         // than this isn't worth having.
         let minimumMB = min(sizeMB, CodeRegion.minimumFallback)
         if crate_code_region_map(sizeMB << 20, minimumMB << 20, needsAuthorization, &region) != CRATE_REGION_OK {
+            defaults.set(false, forKey: claimingKey)
             let errorText = String(cString: strerror(errno))
             AppLog.write("jit: no room for \(sizeMB) MB below 64 GiB: iOS first offered "
                          + "\(String(crate_code_region_first_offer, radix: 16)), largest gap \(crate_code_region_largest_gap >> 20) MiB")
-            return failure(needsAuthorization
+            let (state, region) = failure(needsAuthorization
                 ? "iOS wouldn't map \(sizeMB) MB for code low enough for the debugger to authorize (\(errorText)). Close crate and open it again to retry."
                 : "iOS wouldn't map \(sizeMB) MB for code (\(errorText)). Try a smaller code region.")
+            return .done(state, region)
         }
         let claimedMB = region.size >> 20
         if claimedMB < sizeMB {
             AppLog.write("jit: no room for \(sizeMB) MB below 64 GiB (iOS first offered "
                          + "\(String(crate_code_region_first_offer, radix: 16))); taking the largest gap, \(claimedMB) MB")
         }
+        return .mapped(region, needsAuthorization: needsAuthorization)
+    }
+
+    /// Has the debugger authorize the mapped region (the pause) and tests it.
+    nonisolated private static func finish(_ mapped: crate_code_region, needsAuthorization: Bool) -> (State, crate_code_region?) {
+        defer { UserDefaults.standard.set(false, forKey: claimingKey) }
+        var region = mapped
+        let claimedMB = region.size >> 20
         // Logged before the step that can kill the process, so a crash there has an address.
         AppLog.write("jit: claiming \(claimedMB) MB at \(String(UInt(bitPattern: region.executable), radix: 16)) "
                      + "(iOS first offered \(String(crate_code_region_first_offer, radix: 16))), "
                      + "authorized=\(needsAuthorization)")
+        let started = Date.now
         let status = crate_code_region_finish(&region, needsAuthorization)
         let errorText = String(cString: strerror(errno))
         switch status {
@@ -189,7 +294,7 @@ final class JITSession {
         guard crate_code_region_test(&region) else {
             return failure("Code written into the region didn't run correctly.")
         }
-        AppLog.write("jit: on, \(claimedMB) MB claimed and tested in \(String(format: "%.2f", seconds)) s, "
+        AppLog.write("jit: on, \(claimedMB) MB authorized in \(String(format: "%.2f", seconds)) s and tested, "
                      + "code at \(String(UInt(bitPattern: region.executable), radix: 16)), "
                      + "written at \(String(UInt(bitPattern: region.writable), radix: 16))")
         return (.on(regionMB: claimedMB), region)
