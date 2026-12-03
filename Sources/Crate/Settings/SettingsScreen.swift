@@ -14,6 +14,7 @@ struct SettingsScreen: View {
     @AppStorage(SettingsKey.logsEnabled) private var logsEnabled = true
     @AppStorage(SettingsKey.logsTrackMemory) private var trackMemory = true
     @AppStorage(SettingsKey.vulkanDriver) private var vulkanDriver = VulkanDriver.kosmicKrisp.rawValue
+    @AppStorage(SettingsKey.backgroundVM) private var backgroundVM = false
 
     @State private var memory = MemoryReport()
     @State private var logURL: URL?
@@ -24,6 +25,13 @@ struct SettingsScreen: View {
             Form {
                 jitSection
                 memorySection
+                if CrateHasHostGraphics() {
+                    Section {
+                        Toggle("Keep VM running in background", isOn: $backgroundVM)
+                    } footer: {
+                        Text("Keeps the VM’s CPUs and network running using background audio. Graphics resume when you return. iOS can interrupt or suspend the app.")
+                    }
+                }
                 graphicsSection
                 logsSection
                 aboutSection

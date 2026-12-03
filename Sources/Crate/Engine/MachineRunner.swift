@@ -27,7 +27,10 @@ final class MachineRunner {
         case failed(String)
     }
 
-    private(set) var phase = Phase.idle
+    private let runtime = VMBackgroundRuntime()
+    private(set) var phase = Phase.idle {
+        didSet { runtime.running = phase == .running }
+    }
     /// The VM this runner is running, or last ran.
     private(set) var machineID: Machine.ID?
     let console = ConsoleBridge()
@@ -80,7 +83,13 @@ final class MachineRunner {
     func start(_ vm: Machine, region: crate_code_region) {
         guard !isRunning else { return }
         quickRestarts = 0
-        launch(vm, region: region, restart: false)
+        phase = .starting
+        machineID = vm.id
+        stopRequested = false
+        runtime.whenForeground {
+            if self.stopRequested { self.phase = .stopped("The VM was stopped.") }
+            else { self.launch(vm, region: region, restart: false) }
+        }
     }
 
     /// `start`, and the guest's restarts: those go on with the same console,
@@ -128,7 +137,7 @@ final class MachineRunner {
                 case .success(let made) where self.stopRequested:
                     // Stopped while it was being made: it never starts.
                     self.stopRequested = false
-                    crate_machine_free(made)
+                    self.runtime.whenForeground { crate_machine_free(made) }
                     AppLog.write("vm: stopped while it was being created")
                     self.phase = .stopped("The VM was stopped.")
                 case .success(let made):
@@ -144,11 +153,10 @@ final class MachineRunner {
                         #endif
                     } else {
                         let error = String(cString: crate_last_error())
-                        // Made but not started: let go of it now, before
-                        // anything on the screen can reach it.
+                        // Detach the screen now; driver teardown needs foreground access.
                         console.detach()
                         display.detach()
-                        crate_machine_free(made)
+                        self.runtime.whenForeground { crate_machine_free(made) }
                         self.machine = nil
                         self.phase = .failed("crate couldn't start the VM: \(error).")
                     }
@@ -349,9 +357,11 @@ final class MachineRunner {
         #endif
         console.detach()
         display.detach()
-        // Its memory goes back now rather than when the next VM starts: the
-        // guest's RAM counts against crate's limit, which an install
-        // meanwhile needs.
+        runtime.running = false
+        runtime.whenForeground { self.finishStop(reason, text: text) }
+    }
+
+    private func finishStop(_ reason: crate_stop_reason, text: String) {
         if let machine {
             crate_machine_free(machine)
             self.machine = nil

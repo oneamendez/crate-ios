@@ -75,8 +75,7 @@ targets:
           - CFBundleURLName: com.amendez.crate
             CFBundleURLSchemes:
               - crate
-        # Picture in Picture, which floats the pairing code over Settings and
-        # keeps crate running while the person types it there.
+        # Audio for pairing Picture in Picture and optional background VM execution.
         UIBackgroundModes:
           - audio
     dependencies:

@@ -51,7 +51,8 @@ PATCHES=("$REPO"/Scripts/patches/virglrenderer-angle-integer-attribs.patch
          "$REPO"/Scripts/patches/virglrenderer-apple-keep-passed-socket.patch
          "$REPO"/Scripts/patches/virglrenderer-vulkan-driver-path.patch
          "$REPO"/Scripts/patches/virglrenderer-image-host-import.patch
-         "$REPO"/Scripts/patches/virglrenderer-metal-share.patch)
+         "$REPO"/Scripts/patches/virglrenderer-metal-share.patch
+         "$REPO"/Scripts/patches/virglrenderer-host-activity.patch)
 DIAGNOSTIC="${VIRGL_DIAGNOSTIC:-}"
 # The patches' hash too, so changing one rebuilds.
 PATCH_HASH="$(cat "${PATCHES[@]}" "$REPO/Scripts/patches/libepoxy-ios-angle.patch" | shasum | cut -c1-8)"

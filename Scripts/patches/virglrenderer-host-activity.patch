@@ -1,0 +1,479 @@
+Park the in-process Venus renderer while the host application is inactive.
+
+The GPU worker calls suspend and resume in order. Server socket and ring
+dispatch stop together. After all live dispatches have returned, a fence on
+each queue confirms completion within the caller's remaining time budget.
+The device, guest resources and queued ring commands survive reactivation.
+
+diff --git a/server/render_context.c b/server/render_context.c
+index a5dda00..a95ca65 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "render_context.h"
++#include "venus/vkr_host.h"
+ 
+ #include <sys/mman.h>
+ 
+@@ -234,7 +235,9 @@ render_context_dispatch(struct render_context *ctx)
+       goto fail;
+    }
+ 
++   vkr_host_enter(NULL);
+    const bool ok = entry->dispatch(ctx, &req, req_fds, req_fd_count);
++   vkr_host_leave();
+    if (!ok) {
+       render_log("failed to dispatch context op %d", req.header.op);
+       goto fail;
+@@ -369,21 +372,26 @@ render_context_main(const struct render_context_args *args)
+ 
+    assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
+ 
++   vkr_host_enter(NULL);
+    if (!render_state_init(args->init_flags)) {
++      vkr_host_leave();
+       close(args->ctx_fd);
+       return false;
+    }
+ 
+    if (!render_context_init(&ctx, args)) {
+       render_state_fini();
++      vkr_host_leave();
+       close(args->ctx_fd);
+       return false;
+    }
+ 
++   vkr_host_leave();
+    const bool ok = render_context_run(&ctx);
++   vkr_host_enter(NULL);
+    render_context_fini(&ctx);
+ 
+    render_state_fini();
+-
++   vkr_host_leave();
+    return ok;
+ }
+diff --git a/src/meson.build b/src/meson.build
+index 8e048fa..2bafe5d 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -165,6 +165,7 @@ proxy_sources = [
+ ]
+ 
+ if with_render_server == 'thread'
++   venus_sources += ['venus/vkr_host.c']
+    proxy_sources += [
+       '../server/render_client.c',
+       '../server/render_common.c',
+diff --git a/src/venus/vkr_host.c b/src/venus/vkr_host.c
+new file mode 100644
+index 0000000..9a1a8fc
+--- /dev/null
++++ b/src/venus/vkr_host.c
+@@ -0,0 +1,179 @@
++/* SPDX-License-Identifier: MIT */
++#include "vkr_host.h"
++#include "vkr_device.h"
++#include "vkr_queue.h"
++
++#include <pthread.h>
++#include <time.h>
++
++/* All Venus dispatch is admitted at the server socket or at a ring, once
++ * per batch. Idle socket reads and guest queues do not count as host work.
++ * The owner of virglrenderer is the single caller of suspend and resume. */
++static struct {
++   pthread_mutex_t lock;
++   pthread_cond_t changed;
++   bool suspended;
++   unsigned dispatches;
++   struct list_head queues;
++} host = {
++   .lock = PTHREAD_MUTEX_INITIALIZER,
++   .changed = PTHREAD_COND_INITIALIZER,
++   .queues = { &host.queues, &host.queues },
++};
++
++bool
++vkr_host_enter(const atomic_bool *running)
++{
++   pthread_mutex_lock(&host.lock);
++   while (host.suspended && (!running || atomic_load(running)))
++      pthread_cond_wait(&host.changed, &host.lock);
++   bool admitted = !running || atomic_load(running);
++   if (admitted)
++      host.dispatches++;
++   pthread_mutex_unlock(&host.lock);
++   return admitted;
++}
++
++void
++vkr_host_leave(void)
++{
++   pthread_mutex_lock(&host.lock);
++   assert(host.dispatches);
++   if (!--host.dispatches && host.suspended)
++      pthread_cond_broadcast(&host.changed);
++   pthread_mutex_unlock(&host.lock);
++}
++
++/* A stopped ring must be able to leave even when dispatch is closed. */
++void
++vkr_host_wake(void)
++{
++   pthread_mutex_lock(&host.lock);
++   pthread_cond_broadcast(&host.changed);
++   pthread_mutex_unlock(&host.lock);
++}
++
++void
++vkr_host_add_queue(struct vkr_queue *q)
++{
++   pthread_mutex_lock(&host.lock);
++   list_add(&q->host_link, &host.queues);
++   pthread_mutex_unlock(&host.lock);
++}
++
++void
++vkr_host_remove_queue(struct vkr_queue *q)
++{
++   pthread_mutex_lock(&host.lock);
++   list_del(&q->host_link);
++   pthread_mutex_unlock(&host.lock);
++   /* In thread mode device destruction waits for idle before releasing its
++    * queues. A device whose initialization failed has never submitted. */
++   if (q->host_fence)
++      q->device->proc_table.DestroyFence(q->device->base.handle.device, q->host_fence, NULL);
++}
++
++static uint64_t
++now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++}
++
++static uint64_t
++remaining(uint64_t deadline)
++{
++   uint64_t now = now_ns();
++   return deadline > now ? deadline - now : 0;
++}
++
++static VkResult
++finish_marker(struct vkr_queue *q, uint64_t deadline)
++{
++   const struct vn_device_proc_table *vk = &q->device->proc_table;
++   VkDevice dev = q->device->base.handle.device;
++   VkResult result = vk->WaitForFences(dev, 1, &q->host_fence, VK_TRUE, remaining(deadline));
++   if (result == VK_SUCCESS) {
++      vk->DestroyFence(dev, q->host_fence, NULL);
++      q->host_fence = VK_NULL_HANDLE;
++   }
++   return result;
++}
++
++static VkResult
++drain_queue(struct vkr_queue *q, uint64_t deadline)
++{
++   /* A timed-out marker still belongs to the queue. Complete it before
++    * marking the work submitted since the last return to the foreground. */
++   if (q->host_fence) {
++      VkResult result = finish_marker(q, deadline);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   if (!remaining(deadline))
++      return VK_TIMEOUT;
++   const struct vn_device_proc_table *vk = &q->device->proc_table;
++   VkDevice dev = q->device->base.handle.device;
++   VkFenceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++   VkFence fence;
++   VkResult result = vk->CreateFence(dev, &info, NULL, &fence);
++   if (result != VK_SUCCESS)
++      return result;
++   result = vk->QueueSubmit(q->base.handle.queue, 0, NULL, fence);
++   if (result != VK_SUCCESS) {
++      vk->DestroyFence(dev, fence, NULL);
++      return result;
++   }
++   q->host_fence = fence;
++   return finish_marker(q, deadline);
++}
++
++int
++virgl_renderer_suspend_venus(uint64_t timeout_ns)
++{
++   uint64_t now = now_ns();
++   uint64_t deadline = now + MIN2(timeout_ns, UINT64_MAX - now);
++   pthread_mutex_lock(&host.lock);
++   host.suspended = true;
++   while (host.dispatches) {
++      uint64_t left = remaining(deadline);
++      if (!left) {
++         pthread_mutex_unlock(&host.lock);
++         return VK_TIMEOUT;
++      }
++      struct timespec ts = { .tv_sec = left / 1000000000, .tv_nsec = left % 1000000000 };
++#ifdef __APPLE__
++      int rc = pthread_cond_timedwait_relative_np(&host.changed, &host.lock, &ts);
++#else
++      struct timespec until;
++      clock_gettime(CLOCK_REALTIME, &until);
++      until.tv_nsec += ts.tv_nsec;
++      until.tv_sec += ts.tv_sec + until.tv_nsec / 1000000000;
++      until.tv_nsec %= 1000000000;
++      int rc = pthread_cond_timedwait(&host.changed, &host.lock, &until);
++#endif
++      if (rc && rc != ETIMEDOUT) {
++         pthread_mutex_unlock(&host.lock);
++         return VK_ERROR_INITIALIZATION_FAILED;
++      }
++   }
++   pthread_mutex_unlock(&host.lock);
++   /* Queue creation and teardown are both admitted dispatches. Once all
++    * participants have left, the list and each device remain live until resume. */
++   list_for_each_entry (struct vkr_queue, q, &host.queues, host_link) {
++      VkResult result = drain_queue(q, deadline);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
++}
++
++void
++virgl_renderer_resume_venus(void)
++{
++   pthread_mutex_lock(&host.lock);
++   host.suspended = false;
++   pthread_cond_broadcast(&host.changed);
++   pthread_mutex_unlock(&host.lock);
++}
+diff --git a/src/venus/vkr_host.h b/src/venus/vkr_host.h
+new file mode 100644
+index 0000000..4729ee0
+--- /dev/null
++++ b/src/venus/vkr_host.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_HOST_H
++#define VKR_HOST_H
++
++#include "config.h"
++#include "virglrenderer.h"
++#include <stdatomic.h>
++#include <stdbool.h>
++
++struct vkr_queue;
++
++#if defined(ENABLE_SAME_PROCESS_RENDER_SERVER) && defined(ENABLE_VENUS)
++bool vkr_host_enter(const atomic_bool *running);
++void vkr_host_leave(void);
++void vkr_host_wake(void);
++void vkr_host_add_queue(struct vkr_queue *queue);
++void vkr_host_remove_queue(struct vkr_queue *queue);
++VIRGL_EXPORT int virgl_renderer_suspend_venus(uint64_t timeout_ns);
++VIRGL_EXPORT void virgl_renderer_resume_venus(void);
++#else
++static inline bool vkr_host_enter(const atomic_bool *running) { (void)running; return true; }
++static inline void vkr_host_leave(void) {}
++static inline void vkr_host_wake(void) {}
++static inline void vkr_host_add_queue(struct vkr_queue *queue) { (void)queue; }
++static inline void vkr_host_remove_queue(struct vkr_queue *queue) { (void)queue; }
++#endif
++
++#endif
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index d75a229..5bfd678 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_queue.h"
++#include "vkr_host.h"
+ 
+ #include "vn_protocol_renderer_queue.h"
+ 
+@@ -132,6 +133,7 @@ vkr_queue_sync_thread_fini(struct vkr_queue *queue)
+ void
+ vkr_queue_destroy(struct vkr_context *ctx, struct vkr_queue *queue)
+ {
++   vkr_host_remove_queue(queue);
+    vkr_queue_sync_thread_fini(queue);
+ 
+    list_del(&queue->base.track_head);
+@@ -257,6 +259,7 @@ vkr_queue_create(struct vkr_context *ctx,
+    }
+ 
+    list_inithead(&queue->base.track_head);
++   vkr_host_add_queue(queue);
+ 
+    return queue;
+ }
+diff --git a/src/venus/vkr_queue.h b/src/venus/vkr_queue.h
+index 6a3a909..9b3b8b0 100644
+--- a/src/venus/vkr_queue.h
++++ b/src/venus/vkr_queue.h
+@@ -21,6 +21,10 @@ struct vkr_queue_sync {
+ 
+ struct vkr_queue {
+    struct vkr_object base;
++#ifdef ENABLE_SAME_PROCESS_RENDER_SERVER
++   struct list_head host_link;
++   VkFence host_fence;
++#endif
+ 
+    struct vkr_context *context;
+    struct vkr_device *device;
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index a3fce79..dccb00e 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_ring.h"
++#include "vkr_host.h"
+ 
+ #include <stdio.h>
+ #ifdef __APPLE__
+@@ -328,7 +329,11 @@ vkr_ring_thread(void *arg)
+          const uint32_t ring_head = ring->buffer.cur;
+          vkr_ring_read_buffer(ring, ring->cmd, cmd_size);
+ 
+-         if (!vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head)) {
++         if (!vkr_host_enter(&ring->started))
++            break;
++         bool ok = vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head);
++         vkr_host_leave();
++         if (!ok) {
+             ret = -EINVAL;
+             break;
+          }
+@@ -389,6 +394,7 @@ vkr_ring_stop(struct vkr_ring *ring)
+    ring->started = false;
+    cnd_signal(&ring->cond);
+    mtx_unlock(&ring->mutex);
++   vkr_host_wake();
+ 
+    thrd_join(ring->thread, NULL);
+ 
+diff --git a/tests/meson.build b/tests/meson.build
+index fc4b941..91993e4 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -75,6 +75,12 @@ foreach t : tests
+    test(t[0], test_virgl)
+ endforeach
+ 
++if with_venus and with_render_server == 'thread'
++   venus_host_test = executable('test_venus_host_activity', 'test_venus_host_activity.c',
++                                dependencies: [libvirgl_dep, mesa_dep, venus_dep, check_dep])
++   test('test_venus_host_activity', venus_host_test)
++endif
++
+ # For some unknown reason running this test in paralel with the others
+ # breaks some tests, so run it sequentially until we figure out what
+ # goes wrong
+diff --git a/tests/test_venus_host_activity.c b/tests/test_venus_host_activity.c
+new file mode 100644
+index 0000000..f081e4f
+--- /dev/null
++++ b/tests/test_venus_host_activity.c
+@@ -0,0 +1,92 @@
++/* SPDX-License-Identifier: MIT */
++#include "venus/vkr_host.h"
++#include "venus/vkr_queue.h"
++#include "venus/vkr_device.h"
++
++#include <check.h>
++
++/* Fake only Vulkan's four fence operations. Queue ownership, deadlines and
++ * the lifetime of a marker surviving a timeout use the production code. */
++static struct {
++   unsigned submitted, destroyed;
++   VkResult wait;
++} driver;
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++create_fence(VkDevice dev, const VkFenceCreateInfo *info,
++             const VkAllocationCallbacks *allocator, VkFence *out)
++{
++   (void)dev;
++   (void)allocator;
++   ck_assert_int_eq(info->sType, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
++   *out = (VkFence)(uintptr_t)(driver.submitted + 1);
++   return VK_SUCCESS;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++destroy_fence(VkDevice dev, VkFence fence, const VkAllocationCallbacks *allocator)
++{
++   (void)dev;
++   (void)allocator;
++   ck_assert(fence != VK_NULL_HANDLE);
++   driver.destroyed++;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++submit(VkQueue queue, uint32_t count, const VkSubmitInfo *info, VkFence fence)
++{
++   (void)queue;
++   ck_assert(!count && !info && fence);
++   driver.submitted++;
++   return VK_SUCCESS;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++wait_fences(VkDevice dev, uint32_t count, const VkFence *fences, VkBool32 all,
++            uint64_t timeout)
++{
++   (void)dev;
++   ck_assert(count == 1 && *fences && all && timeout <= 1000000000);
++   return driver.wait;
++}
++
++START_TEST(timeout_then_resume)
++{
++   struct vkr_device dev = { .proc_table = {
++      .CreateFence = create_fence, .DestroyFence = destroy_fence,
++      .QueueSubmit = submit, .WaitForFences = wait_fences,
++   } };
++   struct vkr_queue q = { .device = &dev };
++   vkr_host_add_queue(&q);
++   ck_assert(vkr_host_enter(NULL));
++   ck_assert_int_eq(virgl_renderer_suspend_venus(0), VK_TIMEOUT);
++   ck_assert_uint_eq(driver.submitted, 0);
++   vkr_host_leave();
++   virgl_renderer_resume_venus();
++
++   driver.wait = VK_TIMEOUT;
++   ck_assert_int_eq(virgl_renderer_suspend_venus(1000000000), VK_TIMEOUT);
++   ck_assert_uint_eq(driver.submitted, 1);
++   ck_assert_uint_eq(driver.destroyed, 0);
++   virgl_renderer_resume_venus();
++   driver.wait = VK_SUCCESS;
++   ck_assert_int_eq(virgl_renderer_suspend_venus(1000000000), VK_SUCCESS);
++   ck_assert_uint_eq(driver.submitted, 2);
++   ck_assert_uint_eq(driver.destroyed, 2);
++   virgl_renderer_resume_venus();
++   vkr_host_remove_queue(&q);
++}
++END_TEST
++
++int main(void)
++{
++   Suite *suite = suite_create("Venus host graphics");
++   TCase *tc = tcase_create("quiescence");
++   tcase_add_test(tc, timeout_then_resume);
++   suite_add_tcase(suite, tc);
++   SRunner *runner = srunner_create(suite);
++   srunner_run_all(runner, CK_NORMAL);
++   int failed = srunner_ntests_failed(runner);
++   srunner_free(runner);
++   return failed != 0;
++}

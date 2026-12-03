@@ -8,6 +8,7 @@
 # with their own certificate; Scripts/sign-ipa.sh does it with this team's.
 #
 #     ./Scripts/build-ipa.sh [OUT]     # default build/crate-unsigned.ipa
+#     CRATE_DIR=../crate ./Scripts/build-ipa.sh  # rebuild engine and renderer
 #
 # Needs Frameworks/ (Scripts/fetch-frameworks.sh, fetch-stikjit.sh and
 # fetch-crate.sh, or the build scripts) and XcodeGen.
@@ -20,6 +21,16 @@ OUT="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+if [ -n "${CRATE_DIR:-}" ]; then
+    CRATE_DIR="$(cd "$CRATE_DIR" && pwd)"
+    export CRATE_DIR
+    [ -f "$CRATE_DIR/include/crate.h" ] || { echo "No engine header in $CRATE_DIR" >&2; exit 1; }
+    "$REPO/Scripts/fetch-frameworks.sh"
+    "$REPO/Scripts/fetch-stikjit.sh"
+    "$REPO/Scripts/build-angle.sh"
+    "$REPO/Scripts/build-virgl.sh"
+    "$REPO/Scripts/build-crate.sh"
+fi
 cd "$REPO"
 xcodegen generate --quiet
 xcodebuild archive -quiet -project Crate.xcodeproj -scheme Crate -configuration Release \

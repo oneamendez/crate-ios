@@ -268,6 +268,19 @@ skips itself.
 
 ### IPA
 
+To build the background VM feature from source on a Mac, check out the matching
+engine next to this repository. With Xcode, XcodeGen, Rust, Meson, Ninja,
+pkg-config, PyYAML and Mako installed, run:
+
+    CRATE_DIR=../crate ./Scripts/build-ipa.sh
+
+This rebuilds the engine and the threaded Vulkan renderer together. Enable
+**Settings → Keep VM running in background** to keep guest CPUs and networking
+active while the graphics queues are parked. The option requires an engine
+with the host graphics lifecycle API. iOS can interrupt the audio session or
+suspend the app. A guest reboot requested in the background finishes when the
+app returns to the foreground.
+
 The `ipa` workflow builds an unsigned IPA from the same pinned libraries: run
 by hand it's a workflow artifact, and a version tag (`vX.Y`) makes it a release.
 `./Scripts/build-ipa.sh` builds the same IPA on a Mac. `Scripts/sign-ipa.sh`

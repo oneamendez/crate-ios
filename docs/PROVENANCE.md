@@ -24,7 +24,7 @@ down to the Rust libraries.
 | [MoltenVK](https://github.com/KhronosGroup/MoltenVK) | main 5189f8de86ec | Apache-2.0 | its source at that commit | `build-moltenvk.sh` |
 | [ANGLE](https://chromium.googlesource.com/angle/angle) | 9addc29 | BSD-3-Clause | its source | `build-angle.sh`, one patch |
 | [libepoxy](https://github.com/anholt/libepoxy) | 1.5.10 | MIT | its release's source | `build-virgl.sh`, one patch |
-| [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) | main 8d49ed663813 | MIT | its source at that commit | `build-virgl.sh`, ten patches |
+| [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) | main 8d49ed663813 | MIT | its source at that commit | `build-virgl.sh`, eleven patches |
 | [KosmicKrisp](https://gitlab.freedesktop.org/mesa/mesa), in Mesa | main afec8ff30389 | MIT | Mesa's source at that commit | `build-kk.sh` (after `build-kk-mac.sh`, for Mesa's build-time compilers), five patches |
 
 MoltenVK's build fetches its own dependencies at the revisions its release
@@ -102,6 +102,8 @@ In `Scripts/patches/`, each with a header saying what it changes and why:
   exports as a dma-buf is KosmicKrisp's Metal heap, shared with vrend as a
   Metal object; vrend shows it to the desktop's OpenGL through ANGLE, so a
   Vulkan app's frames reach the desktop without a copy on the CPU.
+- `virglrenderer-host-activity.patch` lets the host pause threaded Venus
+  dispatch and drain live Vulkan queues before the app enters the background.
 - `kosmickrisp-ios-device.patch`, `kosmickrisp-ios-vm.patch`: KosmicKrisp on
   iOS, which has no `MTLCopyAllDevices` and no `mach_vm.h`.
 - `kosmickrisp-link-metal.patch`: KosmicKrisp links Metal itself rather than

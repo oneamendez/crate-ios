@@ -37,6 +37,19 @@ export PATH="$DEPOT:$PATH" DEPOT_TOOLS_METRICS=0
 
 if [ "$(cat "$DEST/ANGLE.version" 2>/dev/null)" = "$STAMP" ] \
     && [ -d "$DEST/EGL.framework" ] && [ -d "$DEST/GLESv2.framework" ]; then
+    # The binary frameworks release omits the public EGL headers used when
+    # rebuilding virglrenderer. Fetch only the pinned headers in that case.
+    if [ ! -f "$REPO/.deps/angle-include/EGL/egl.h" ]; then
+        mkdir -p "$REPO/.deps"
+        stage=$(mktemp -d "$REPO/.deps/angle-headers.XXXXXX")
+        trap 'rm -rf "$stage"' EXIT
+        git init --quiet "$stage/source"
+        git -C "$stage/source" remote add origin https://chromium.googlesource.com/angle/angle.git
+        git -C "$stage/source" fetch --quiet --filter=blob:none --depth 1 origin "$REV"
+        git -C "$stage/source" archive FETCH_HEAD include | tar -xf - -C "$stage"
+        mkdir -p "$REPO/.deps/angle-include"
+        cp -R "$stage/include/." "$REPO/.deps/angle-include/"
+    fi
     echo "$STAMP already in Frameworks/GPU/"
     exit 0
 fi

@@ -24,6 +24,7 @@ enum JITMethod: String, CaseIterable, Identifiable {
 /// The settings Crate keeps in UserDefaults, by key, so every `@AppStorage`
 /// that reads one spells it the same way.
 enum SettingsKey {
+    static let backgroundVM = "vm.runInBackground"
     static let jitMethod = "jit.method"
     static let jitAtLaunch = "jit.turnOnAtLaunch"
     static let codeRegionMB = "jit.codeRegionMB"
