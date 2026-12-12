@@ -182,6 +182,13 @@ user-mode, through [libslirp](https://gitlab.freedesktop.org/slirp/libslirp)
 (BSD-3-Clause) and [GLib](https://gitlab.gnome.org/GNOME/glib) (LGPL-2.1-or-later),
 built from source as dynamic frameworks the app embeds.
 
+The VM has one playback-only virtio sound card. On Linux, the `virtio_snd`
+driver exposes it to ALSA. The app plays 48 kHz stereo PCM through the current
+iOS output, including a display when iOS selects it for audio. The app does
+not use the microphone. To check the guest, run `aplay -l`, then play a
+short local audio file. Check the iOS route separately before testing with
+an external monitor.
+
 ## VM images
 
 The images come from
@@ -216,12 +223,14 @@ own GL messages; with `CRATE_LOG=debug`, its debug lines.
 
 ## Build
 
-The libraries go into `Frameworks/`, which isn't committed. Fetch them, each
-pinned to a release and checked against its SHA-256:
+The libraries go into `Frameworks/`, which isn't committed. This branch
+requires a checkout of the engine with `crate_config_add_audio_output`.
+The v0.2.0 binary lacks that API. Set `CRATE_DIR` to the engine checkout
+and install Rust with rustup before building.
 
     ./Scripts/fetch-frameworks.sh  # idevice, libslirp and GLib, the GPU stack
     ./Scripts/fetch-stikjit.sh     # StikJIT 2.0.1
-    ./Scripts/fetch-crate.sh       # crate v0.2.0
+    ./Scripts/build-crate.sh       # build the engine from CRATE_DIR
     xcodegen generate
     open Crate.xcodeproj
 
@@ -240,11 +249,12 @@ With `--jit=on` the Simulator has no code region, so starting a VM pretends: its
 screenshot becomes the display, and the console shows a login prompt that
 echoes typing.
 
-`VERIFY_ATTESTATION=1` makes the crate and frameworks fetches also check, with
-gh, that each release's own workflow built it. To change crate and the app at
-once, build crate from a checkout instead of fetching it:
+`VERIFY_ATTESTATION=1` checks the downloaded frameworks release with gh.
+Run the engine build again after changing the Rust code. To test the Swift
+playback buffer on a Mac, run:
 
-    ./Scripts/build-crate.sh       # crate from ~/Repos/crate (CRATE_DIR); needs Rust
+    swiftc Sources/Crate/Engine/AudioInbox.swift Tests/AudioInboxTests.swift -o /tmp/crate-inbox
+    /tmp/crate-inbox
 
 The frameworks release is these scripts' output; build them to change one, and
 publish a new release with `./Scripts/release-frameworks.sh TAG`, then pin the

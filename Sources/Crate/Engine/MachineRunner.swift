@@ -32,6 +32,7 @@ final class MachineRunner {
     private(set) var machineID: Machine.ID?
     let console = ConsoleBridge()
     let display = DisplayBridge()
+    private let audio = AudioBridge()
     private var machine: OpaquePointer?
     /// What the VM was started from, to start it again when its guest
     /// restarts (`stopped`).
@@ -93,6 +94,7 @@ final class MachineRunner {
             console.detach()
             display.detach()
             crate_machine_free(old)
+            audio.detach()
             machine = nil
         }
         // Set before the checks, so a VM that can't start shows why on its
@@ -119,10 +121,12 @@ final class MachineRunner {
                      + "code \(region.size >> 20) MiB; \(settings.commandLine)")
         let console = self.console
         let display = self.display
+        let audio = self.audio
         let context = Unmanaged.passUnretained(self).toOpaque()
         Task.detached(priority: .userInitiated) {
             let started = Date.now
-            let result = Self.create(settings, region: region, console: console, display: display, context: context)
+            let result = Self.create(settings, region: region, console: console, display: display,
+                                     audio: audio, context: context)
             await MainActor.run {
                 switch result {
                 case .success(let made) where self.stopRequested:
@@ -149,6 +153,7 @@ final class MachineRunner {
                         console.detach()
                         display.detach()
                         crate_machine_free(made)
+                        audio.detach()
                         self.machine = nil
                         self.phase = .failed("crate couldn't start the VM: \(error).")
                     }
@@ -278,7 +283,7 @@ final class MachineRunner {
 
     nonisolated private static func create(_ settings: Settings, region: crate_code_region,
                                            console: ConsoleBridge, display: DisplayBridge,
-                                           context: UnsafeMutableRawPointer) -> Created {
+                                           audio: AudioBridge, context: UnsafeMutableRawPointer) -> Created {
         guard let config = crate_config_new("virt") else { return .failure("crate doesn't know the virt board.") }
         defer { crate_config_free(config) }
         func check(_ status: crate_status, _ what: String) -> String? {
@@ -317,6 +322,13 @@ final class MachineRunner {
             },
             { check(crate_config_add_input(config, CRATE_INPUT_KEYBOARD | CRATE_INPUT_TABLET), "the keyboard and tablet") },
             {
+                var callbacks = audio.callbacks
+                if let failure = check(crate_config_add_audio_output(config, &callbacks), "the sound card") {
+                    AppLog.write("audio: \(failure)")
+                }
+                return nil
+            },
+            {
                 check(crate_config_set_state_callback(config, { context, state, reason in
                     guard let context, state == CRATE_STATE_STOPPED else { return }
                     let runner = Unmanaged<MachineRunner>.fromOpaque(context).takeUnretainedValue()
@@ -354,6 +366,7 @@ final class MachineRunner {
         // meanwhile needs.
         if let machine {
             crate_machine_free(machine)
+            audio.detach()
             self.machine = nil
             AppLog.write("vm: freed, footprint \(MemoryReport().footprint >> 20) MiB")
         }
