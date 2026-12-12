@@ -35,7 +35,7 @@ final class MachineRunner {
     private var machine: OpaquePointer?
     /// What the VM was started from, to start it again when its guest
     /// restarts (`stopped`).
-    private var current: (vm: Machine, region: crate_code_region)?
+    private var current: (vm: Machine, region: crate_code_region, budget: CodeRegion)?
     /// When the VM last started, and how many restarts in a row came within
     /// `quickRestart` of a start: a guest that keeps restarting at once, as a
     /// kernel that panics and reboots does, isn't started again after
@@ -77,15 +77,15 @@ final class MachineRunner {
     /// Builds the machine from `vm` and its guest files and starts it, in the
     /// code region JIT claimed. Creating it loads the kernel and maps the
     /// guest's memory, so it happens off the main thread.
-    func start(_ vm: Machine, region: crate_code_region) {
+    func start(_ vm: Machine, region: crate_code_region, budget: CodeRegion) {
         guard !isRunning else { return }
         quickRestarts = 0
-        launch(vm, region: region, restart: false)
+        launch(vm, region: region, budget: budget, restart: false)
     }
 
     /// `start`, and the guest's restarts: those go on with the same console,
     /// as a serial line does across a reboot, its log included.
-    private func launch(_ vm: Machine, region: crate_code_region, restart: Bool) {
+    private func launch(_ vm: Machine, region: crate_code_region, budget: CodeRegion, restart: Bool) {
         stopRequested = false
         if let old = machine {
             // Nothing may reach it once it's freed: the screen's touches and
@@ -110,11 +110,12 @@ final class MachineRunner {
             return
         }
         phase = .starting
-        current = (vm, region)
+        current = (vm, region, budget)
         startedAt = .now
         if !restart { console.reset() }
         display.reset()
-        let settings = Settings(vm: vm, files: files, display: display)
+        let settings = Settings(vm: vm, files: files, display: display,
+                                budget: budget, claimedMiB: region.size >> 20)
         AppLog.write("vm: starting \(vm.name): \(settings.cpus) CPUs, \(settings.memoryMiB) MiB, "
                      + "code \(region.size >> 20) MiB; \(settings.commandLine)")
         let console = self.console
@@ -196,10 +197,11 @@ final class MachineRunner {
         let displayModes: [crate_display_mode]
         let gpu: crate_gpu
 
-        init(vm: Machine, files: GuestFiles, display: DisplayBridge) {
-            // A core left for the app and iOS.
-            cpus = max(1, min(vm.cpuCount, ProcessInfo.processInfo.activeProcessorCount - 1))
-            memoryMiB = Self.memory(askedGB: vm.memoryGB)
+        init(vm: Machine, files: GuestFiles, display: DisplayBridge, budget: CodeRegion, claimedMiB: Int) {
+            cpus = CodeRegion.usableCPUs(vm.cpuCount)
+            memoryMiB = budget.guestMiB(askedGB: vm.memoryGB,
+                                         availableMiB: Int(os_proc_available_memory() >> 20),
+                                         claimedMiB: claimedMiB)
             kernel = files.kernel.path
             initrd = files.initrd.path
             disk = files.disk.path
@@ -223,18 +225,6 @@ final class MachineRunner {
                 sizes.insert(preferred, at: 0)
             }
             return sizes.map { crate_display_mode(width: UInt32($0.0), height: UInt32($0.1)) }
-        }
-
-        /// What the VM asked for, unless that wouldn't fit beside the app in
-        /// what iOS lets crate have: the code region is already in the app's
-        /// footprint, and the guest's memory counts as it touches it.
-        static func memory(askedGB: Int) -> Int {
-            let asked = askedGB * 1024
-            let available = Int(os_proc_available_memory() >> 20)
-            guard available > 0 else { return asked }
-            let headroom = 768
-            let fits = max(1024, (available - headroom) / 2 * 2)
-            return min(asked, fits)
         }
 
         /// For a VM put on the iPhone by hand from aTerm's image, which has no
@@ -369,7 +359,7 @@ final class MachineRunner {
                 return
             }
             AppLog.write("vm: starting again, as the guest asked")
-            launch(current.vm, region: current.region, restart: true)
+            launch(current.vm, region: current.region, budget: current.budget, restart: true)
             return
         }
         phase = reason == CRATE_STOP_ERROR ? .failed(text) : .stopped(text)

@@ -36,7 +36,7 @@ struct CrateApp: App {
         _store = State(initialValue: store)
         // First, while a debugger that will leave once it has authorized the
         // code region is still attached.
-        let jit = JITSession()
+        let jit = JITSession(largestCPUCount: store.machines.map(\.cpuCount).max() ?? 0)
         jit.start()
         #if DEBUG
         if options.jitOverlay { jit.previewAuthorizing() }
