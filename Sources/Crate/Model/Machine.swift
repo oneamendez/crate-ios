@@ -33,6 +33,8 @@ struct Machine: Identifiable, Codable, Hashable {
     /// On iPhone Duo in landscape, the desktop runs on under the side bar to
     /// the screen's edge. Nil, from before there was the choice, is on.
     var fullWidthInLandscape: Bool?
+    /// Absent on older VMs. Sharing is opt-in for each guest.
+    var sharedClipboard: Bool?
     /// When its card's preview (GuestFiles.preview) was last saved; nil
     /// before it has been stopped from its screen.
     var previewDate: Date?
@@ -40,6 +42,13 @@ struct Machine: Identifiable, Codable, Hashable {
     var isFullWidthInLandscape: Bool { fullWidthInLandscape ?? true }
 
     var usesVenus: Bool { venus ?? Self.venusByDefault(imageID: imageID) }
+
+    /// The bundled extension targets GNOME Shell 50 on the Ubuntu 26.04 image.
+    var supportsClipboard: Bool {
+        distributionID == "ubuntu" && version.hasPrefix("26.04") && desktop == "GNOME"
+    }
+
+    var usesClipboard: Bool { supportsClipboard && sharedClipboard == true }
 
     /// For an image whose catalog entry doesn't say: on, except for Debian 13.
     /// Its Mesa (25.0) offers a Venus device that can't draw to a window, so

@@ -31,6 +31,7 @@ final class MachineRunner {
     /// The VM this runner is running, or last ran.
     private(set) var machineID: Machine.ID?
     let console = ConsoleBridge()
+    private var clipboard: ClipboardBridge?
     let display = DisplayBridge()
     private var machine: OpaquePointer?
     /// What the VM was started from, to start it again when its guest
@@ -91,6 +92,7 @@ final class MachineRunner {
             // Nothing may reach it once it's freed: the screen's touches and
             // typing go through the bridges.
             console.detach()
+            clipboard?.stop()
             display.detach()
             crate_machine_free(old)
             machine = nil
@@ -118,11 +120,14 @@ final class MachineRunner {
         AppLog.write("vm: starting \(vm.name): \(settings.cpus) CPUs, \(settings.memoryMiB) MiB, "
                      + "code \(region.size >> 20) MiB; \(settings.commandLine)")
         let console = self.console
+        let clipboard = vm.usesClipboard ? ClipboardBridge() : nil
+        self.clipboard = clipboard
         let display = self.display
         let context = Unmanaged.passUnretained(self).toOpaque()
         Task.detached(priority: .userInitiated) {
             let started = Date.now
-            let result = Self.create(settings, region: region, console: console, display: display, context: context)
+            let result = Self.create(settings, region: region, console: console, clipboard: clipboard,
+                                     display: display, context: context)
             await MainActor.run {
                 switch result {
                 case .success(let made) where self.stopRequested:
@@ -136,6 +141,7 @@ final class MachineRunner {
                     console.attach(machine: made)
                     display.attach(machine: made)
                     if crate_machine_start(made) == CRATE_OK {
+                        clipboard?.start(machine: made)
                         AppLog.write(String(format: "vm: running, created in %.2f s", Date.now.timeIntervalSince(started)))
                         self.phase = .running
                         self.memoryLog.start()
@@ -277,10 +283,26 @@ final class MachineRunner {
     }
 
     nonisolated private static func create(_ settings: Settings, region: crate_code_region,
-                                           console: ConsoleBridge, display: DisplayBridge,
+                                           console: ConsoleBridge, clipboard: ClipboardBridge?, display: DisplayBridge,
                                            context: UnsafeMutableRawPointer) -> Created {
         guard let config = crate_config_new("virt") else { return .failure("crate doesn't know the virt board.") }
         defer { crate_config_free(config) }
+        let prepared: URL?
+        let commandLine: String
+        do {
+            if clipboard != nil {
+                prepared = try ClipboardBoot.prepare(original: URL(fileURLWithPath: settings.initrd))
+                // Reserve the first virtio console for the guest helper.
+                commandLine = settings.commandLine + " crate.clipboard=1 systemd.mask=serial-getty@hvc0.service"
+            } else {
+                prepared = nil
+                commandLine = settings.commandLine
+            }
+        } catch {
+            return .failure("Could not prepare clipboard sharing. Turn off Share Text Clipboard to start normally. \(error.localizedDescription)")
+        }
+        // crate_machine_create loads the entire initrd before returning.
+        defer { if let prepared { try? FileManager.default.removeItem(at: prepared) } }
         func check(_ status: crate_status, _ what: String) -> String? {
             status == CRATE_OK ? nil : "crate refused \(what): \(String(cString: crate_last_error()))."
         }
@@ -290,8 +312,8 @@ final class MachineRunner {
             { check(crate_config_set_memory(config, UInt64(settings.memoryMiB) << 20), "\(settings.memoryMiB) MiB of memory") },
             { check(crate_config_set_jit_region(config, region.executable, region.writable, region.size), "the code region") },
             { check(crate_config_set_kernel(config, settings.kernel), "the kernel") },
-            { check(crate_config_set_initrd(config, settings.initrd), "the initrd") },
-            { check(crate_config_set_cmdline(config, settings.commandLine), "the kernel command line") },
+            { check(crate_config_set_initrd(config, prepared?.path ?? settings.initrd), "the initrd") },
+            { check(crate_config_set_cmdline(config, commandLine), "the kernel command line") },
             { check(crate_config_add_disk(config, settings.disk, 0), "the disk") },
             {
                 guard let seed = settings.seed else { return nil }
@@ -305,6 +327,10 @@ final class MachineRunner {
                 var callbacks = console.callbacks
                 var index: UInt32 = 0
                 return check(crate_config_add_console(config, CRATE_CONSOLE_SERIAL, &callbacks, &index), "the console")
+            },
+            {
+                guard let clipboard else { return nil }
+                return check(clipboard.configure(config), "the clipboard channel")
             },
             {
                 var callbacks = display.callbacks
@@ -348,6 +374,7 @@ final class MachineRunner {
         debugHooks.stop()
         #endif
         console.detach()
+        clipboard?.stop()
         display.detach()
         // Its memory goes back now rather than when the next VM starts: the
         // guest's RAM counts against crate's limit, which an install

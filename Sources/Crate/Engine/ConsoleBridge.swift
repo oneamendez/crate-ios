@@ -19,7 +19,7 @@ import Foundation
 final class ConsoleBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var machine: OpaquePointer?
-    /// The serial console is the machine's first and only console.
+    /// The serial console is always added first.
     private let index: UInt32 = 0
 
     private var shown: [UInt8] = []

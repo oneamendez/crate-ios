@@ -67,6 +67,7 @@ Linux images of your own, and other operating systems.
   [Known issues](#known-issues))
 - iPhone Duo layouts that follow the fold
 - The VM's serial console, a tab away from its desktop
+- [Shared text clipboard](#shared-text-clipboard) with Ubuntu 26.04 and GNOME
 - JIT from crate's built-in StikJIT, or from StikDebug
 - Logs to share for bug reports, kept across a crash, with memory tracking
 
@@ -129,7 +130,8 @@ engine go to its repository.
 2. **Monitors and devices.** An external monitor already works as the VM's
    screen. Next, the keyboards, mice, game controllers, cameras, microphones,
    USB storage and other devices iOS lets an app reach, passed through to the
-   VM; the other way, the VM's sound, clipboard and files reaching iOS.
+   VM. In the other direction, bring sound and files to iOS and extend
+   clipboard sharing to more desktops.
 3. **More systems.** Omarchy back in the catalog once its bugs are fixed,
    custom Linux images of your own, then other operating systems.
 
@@ -148,6 +150,21 @@ Three tabs:
   which asks for the account to make in the VM.
 - **Settings**: JIT, memory, logs, and Acknowledgements: the licenses of
   crate and of everything it carries.
+
+## Shared text clipboard
+
+On the Ubuntu 26.04 GNOME VM's card, open **Edit Settings** and turn on
+**Share Text Clipboard**. Start the VM again and sign in to the desktop.
+This also works on an existing installation. iOS may ask for paste permission.
+
+Only enable this for a VM you trust. When the desktop connects, it can read
+the current text on the iOS clipboard. After that, copying text on either
+side updates the other while crate is active. The limit is 256 KiB of UTF-8
+per copy. Images and files stay on the side where you copied them.
+
+Sharing is off by default. Turning it off takes effect at the next VM start.
+The [GNOME extension](Guest/Clipboard/README.md) stays installed but does
+nothing on boots without the clipboard channel.
 
 ## JIT
 

@@ -31,6 +31,14 @@ struct MachineSettingsSheet: View {
                     Text(memoryFooter)
                 }
 
+                if current.supportsClipboard {
+                    Section {
+                        Toggle("Share Text Clipboard", isOn: sharedClipboard)
+                    } footer: {
+                        Text("Share the current clipboard and newly copied text both ways while crate is active. Enabling this installs a GNOME extension in Ubuntu. Changes apply the next time you start the VM.")
+                    }
+                }
+
                 Section {
                     Toggle("Vulkan on the GPU", isOn: venus)
                 } header: {
@@ -82,6 +90,18 @@ struct MachineSettingsSheet: View {
             set: { gb in
                 var changed = current
                 changed.memoryGB = gb
+                store.update(changed)
+            })
+    }
+
+    // MARK: - Clipboard
+
+    private var sharedClipboard: Binding<Bool> {
+        Binding(
+            get: { current.usesClipboard },
+            set: { on in
+                var changed = current
+                changed.sharedClipboard = on
                 store.update(changed)
             })
     }

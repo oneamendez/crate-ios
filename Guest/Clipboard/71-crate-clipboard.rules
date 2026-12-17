@@ -1,0 +1,2 @@
+# Only the active local desktop, only on boots with crate's extra virtio console.
+SUBSYSTEM=="tty", KERNEL=="hvc0", TEST=="/run/crate-clipboard/install.py", TAG+="uaccess"

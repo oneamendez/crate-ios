@@ -1,0 +1,7 @@
+{
+  "uuid": "clipboard@crate.local",
+  "name": "crate Shared Clipboard",
+  "description": "Share copied text with crate over a dedicated virtio console.",
+  "shell-version": ["50"],
+  "version": 1
+}

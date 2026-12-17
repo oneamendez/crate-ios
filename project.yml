@@ -100,6 +100,22 @@ targets:
     # iPhones only and crate opens them itself, so they're copied in, not linked;
     # without them the VM still runs, in 2D.
     postBuildScripts:
+      - name: Package the Ubuntu clipboard helper
+        inputFiles:
+          - $(SRCROOT)/Scripts/build-clipboard.py
+          - $(SRCROOT)/Guest/Clipboard/50-crate-clipboard.conf
+          - $(SRCROOT)/Guest/Clipboard/71-crate-clipboard.rules
+          - $(SRCROOT)/Guest/Clipboard/boot.conf
+          - $(SRCROOT)/Guest/Clipboard/channel.js
+          - $(SRCROOT)/Guest/Clipboard/extension.js
+          - $(SRCROOT)/Guest/Clipboard/install.py
+          - $(SRCROOT)/Guest/Clipboard/local-boot.sh
+          - $(SRCROOT)/Guest/Clipboard/metadata.json
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Clipboard.cpio
+        script: |
+          set -eu
+          python3 "$SRCROOT/Scripts/build-clipboard.py" "$SCRIPT_OUTPUT_FILE_0"
       - name: Embed GPU frameworks
         basedOnDependencyAnalysis: false
         script: |
