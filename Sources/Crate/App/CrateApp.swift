@@ -51,6 +51,21 @@ struct CrateApp: App {
                 .environment(jit)
                 .environment(runner)
                 .environment(installer)
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                    runner.setForeground(false)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                    runner.setForeground(true)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    runner.sampleMemory(warning: true)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+                    runner.refreshBudget()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+                    runner.refreshBudget()
+                }
         }
     }
 }

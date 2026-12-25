@@ -216,12 +216,14 @@ own GL messages; with `CRATE_LOG=debug`, its debug lines.
 
 ## Build
 
-The libraries go into `Frameworks/`, which isn't committed. Fetch them, each
-pinned to a release and checked against its SHA-256:
+The libraries go into `Frameworks/`, which isn't committed. The framework
+and StikJIT downloads are pinned by SHA-256. The engine builds from a
+pinned commit with [local performance patches](docs/PROVENANCE.md#the-patches).
+Install Rust via rustup on an Apple silicon Mac before building.
 
     ./Scripts/fetch-frameworks.sh  # idevice, libslirp and GLib, the GPU stack
     ./Scripts/fetch-stikjit.sh     # StikJIT 2.0.1
-    ./Scripts/fetch-crate.sh       # crate v0.2.0
+    ./Scripts/fetch-crate.sh       # crate v0.2.0 with patches
     xcodegen generate
     open Crate.xcodeproj
 
@@ -240,11 +242,22 @@ With `--jit=on` the Simulator has no code region, so starting a VM pretends: its
 screenshot becomes the display, and the console shows a login prompt that
 echoes typing.
 
-`VERIFY_ATTESTATION=1` makes the crate and frameworks fetches also check, with
-gh, that each release's own workflow built it. To change crate and the app at
-once, build crate from a checkout instead of fetching it:
+`VERIFY_ATTESTATION=1` checks the frameworks release with gh. To change
+crate and the app together, apply `Scripts/patches/crate/*.patch` with
+`git apply` in a checkout of the pinned engine and build it locally.
 
     ./Scripts/build-crate.sh       # crate from ~/Repos/crate (CRATE_DIR); needs Rust
+
+For a performance comparison, `--cpu-display` disables shared Metal
+scanout. The default guest refresh is 60 Hz. `--refresh=120` opts in on a
+compatible built-in display. The thermal and Low Power Mode caps still
+apply. `--virtio-mem` requires guest support for automatic memory onlining.
+It leaves at least 2 GiB of boot RAM when it splits the configured memory.
+Guests lacking that driver should keep the default fixed RAM layout.
+
+    Tests/test-performance.sh      # host pressure policy and frame copies
+    Tests/test-metal.sh            # macOS Metal, uses UTM's EGL or CRATE_EGL
+    TEST_ENGINE=1 Scripts/fetch-crate.sh  # also run Rust tests with libslirp
 
 The frameworks release is these scripts' output; build them to change one, and
 publish a new release with `./Scripts/release-frameworks.sh TAG`, then pin the

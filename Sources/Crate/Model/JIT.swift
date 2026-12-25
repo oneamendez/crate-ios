@@ -44,11 +44,11 @@ enum SettingsKey {
 }
 
 /// Sizes offered for the JIT code region, in MB. It is claimed once per launch,
-/// so a change applies the next time crate opens. The default is the largest:
-/// more room for translated code means less retranslating.
+/// so a change applies the next time crate opens. Leave more space for guest
+/// memory by default. An explicit user choice still takes precedence.
 enum CodeRegion {
     static let choices = [128, 256, 384, 512, 768, 1024]
-    static let standard = 1024
+    static let standard = 256
     /// When the size chosen doesn't fit where the debugger can authorize it,
     /// crate takes the largest gap that does, down to this.
     static let minimumFallback = 256

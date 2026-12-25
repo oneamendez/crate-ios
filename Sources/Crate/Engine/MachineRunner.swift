@@ -5,6 +5,7 @@
 import CrateEngine
 import Foundation
 import Observation
+import UIKit
 
 /// The VM that's running, on crate (Frameworks/Crate.xcframework, built from
 /// the crate repository by Scripts/build-crate.sh).
@@ -49,6 +50,15 @@ final class MachineRunner {
     private var stopRequested = false
     /// crate's memory in the log while the VM runs.
     private let memoryLog = MemoryLog()
+    @ObservationIgnored private var memoryWatch: Task<Void, Never>?
+    @ObservationIgnored private var pressure = GuestPressure()
+    @ObservationIgnored private var balloon: BalloonController?
+    @ObservationIgnored private var dynamicMemory: DynamicMemoryController?
+    @ObservationIgnored private var thermal = ThermalLimit()
+    @ObservationIgnored private var budget: RuntimeBudget?
+    @ObservationIgnored private var foreground = true
+    private let highRefresh = ProcessInfo.processInfo.arguments.contains("--refresh=120")
+        && UIScreen.main.maximumFramesPerSecond >= 120
     #if DEBUG
     private let debugHooks = DebugHooks()
     #endif
@@ -90,6 +100,7 @@ final class MachineRunner {
         if let old = machine {
             // Nothing may reach it once it's freed: the screen's touches and
             // typing go through the bridges.
+            stopWatching()
             console.detach()
             display.detach()
             crate_machine_free(old)
@@ -135,6 +146,7 @@ final class MachineRunner {
                     self.machine = made
                     console.attach(machine: made)
                     display.attach(machine: made)
+                    self.watchResources(settings)
                     if crate_machine_start(made) == CRATE_OK {
                         AppLog.write(String(format: "vm: running, created in %.2f s", Date.now.timeIntervalSince(started)))
                         self.phase = .running
@@ -146,6 +158,7 @@ final class MachineRunner {
                         let error = String(cString: crate_last_error())
                         // Made but not started: let go of it now, before
                         // anything on the screen can reach it.
+                        self.stopWatching()
                         console.detach()
                         display.detach()
                         crate_machine_free(made)
@@ -180,6 +193,99 @@ final class MachineRunner {
         crate_machine_kill(machine)
     }
 
+    // MARK: - Host pressure and worker scheduling
+
+    func setForeground(_ active: Bool) {
+        foreground = active
+        display.setForeground(active)
+        refreshBudget()
+    }
+
+    func refreshBudget() {
+        guard let machine, !stopRequested else { return }
+        let state = ProcessInfo.processInfo
+        thermal.update(state.thermalState.rawValue, now: state.systemUptime)
+        let next = RuntimeBudget(thermal: thermal.level, lowPower: state.isLowPowerModeEnabled,
+                                 memory: pressure, highRefresh: highRefresh,
+                                 foreground: foreground, recentInput: display.recentInput)
+        if next.refreshHz != budget?.refreshHz { display.setFrameRate(next.refreshHz) }
+        if next.priority != budget?.priority {
+            let qos: UInt32
+            switch next.priority {
+            case .utility: qos = CRATE_QOS_UTILITY
+            case .normal: qos = CRATE_QOS_DEFAULT
+            case .initiated: qos = CRATE_QOS_INITIATED
+            }
+            if crate_machine_set_worker_qos(machine, qos) != CRATE_OK {
+                AppLog.write("vm: cannot set worker priority: \(String(cString: crate_last_error()))")
+            }
+        }
+        budget = next
+    }
+
+    private func watchResources(_ settings: Settings) {
+        balloon = BalloonController(guestMiB: settings.memoryMiB)
+        if settings.dynamicMiB > 0 {
+            dynamicMemory = DynamicMemoryController(maxMiB: settings.dynamicMiB)
+        }
+        display.onInput = { [weak self] in self?.refreshBudget() }
+        refreshBudget()
+        memoryWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.sampleMemory()
+            }
+        }
+    }
+
+    private func stopWatching() {
+        memoryWatch?.cancel()
+        memoryWatch = nil
+        display.onInput = nil
+        budget = nil
+        pressure = GuestPressure()
+        thermal = ThermalLimit()
+        balloon = nil
+        dynamicMemory = nil
+    }
+
+    func sampleMemory(warning: Bool = false) {
+        guard let machine, phase == .running, !stopRequested else { return }
+        #if targetEnvironment(simulator)
+        let available: Int? = nil
+        #else
+        let available: Int? = Int(os_proc_available_memory() >> 20)
+        #endif
+        let previous = pressure.level
+        pressure.update(availableMiB: available, warning: warning)
+        if warning || (previous != pressure.level && pressure.level != .normal) { display.trimFrames() }
+        refreshBudget()
+        guard let available else { return }
+
+        // Reclaim removable blocks first. Fall back to ballooning if the
+        // guest has no hotplug driver or has already unplugged all blocks.
+        if dynamicMemory != nil {
+            let plugged = Int(crate_machine_memory_plugged(machine) >> 20)
+            let drainBalloon = (balloon?.targetMiB ?? 0) > 0 && !warning && available > 896
+            if !drainBalloon {
+                if let target = dynamicMemory?.update(availableMiB: available, pluggedMiB: plugged, warning: warning),
+                   crate_machine_set_memory_target(machine, target) != CRATE_OK {
+                    AppLog.write("vm: memory hotplug unavailable: \(String(cString: crate_last_error()))")
+                    dynamicMemory = nil
+                }
+                if let dynamicMemory, dynamicMemory.isActive, plugged > 0 || dynamicMemory.targetMiB > 0 { return }
+            }
+        }
+        guard balloon != nil else { return }
+        let actual = Int(crate_machine_balloon_actual(machine) >> 20)
+        if let target = balloon?.update(availableMiB: available, actualMiB: actual, warning: warning),
+           crate_machine_set_balloon_target(machine, target) != CRATE_OK {
+            AppLog.write("vm: balloon unavailable: \(String(cString: crate_last_error()))")
+            balloon = nil
+        }
+    }
+
     // MARK: - Building the machine
 
     /// What the machine is given: the VM's settings, held to what this iPhone
@@ -187,6 +293,7 @@ final class MachineRunner {
     nonisolated private struct Settings: Sendable {
         let cpus: Int
         let memoryMiB: Int
+        let dynamicMiB: Int
         let kernel: String
         let initrd: String
         let disk: String
@@ -199,7 +306,11 @@ final class MachineRunner {
         init(vm: Machine, files: GuestFiles, display: DisplayBridge) {
             // A core left for the app and iOS.
             cpus = max(1, min(vm.cpuCount, ProcessInfo.processInfo.activeProcessorCount - 1))
-            memoryMiB = Self.memory(askedGB: vm.memoryGB)
+            // Preserve boot RAM for guests without a virtio-mem driver.
+            let split = GuestMemory.dynamicSplit(totalMiB: Self.memory(askedGB: vm.memoryGB),
+                allowDynamic: ProcessInfo.processInfo.arguments.contains("--virtio-mem"))
+            memoryMiB = split.baseMiB
+            dynamicMiB = split.dynamicMiB
             kernel = files.kernel.path
             initrd = files.initrd.path
             disk = files.disk.path
@@ -288,11 +399,17 @@ final class MachineRunner {
             { check(crate_config_set_cpu_backend(config, CRATE_CPU_JIT), "the CPU backend") },
             { check(crate_config_set_cpus(config, UInt32(settings.cpus)), "\(settings.cpus) CPUs") },
             { check(crate_config_set_memory(config, UInt64(settings.memoryMiB) << 20), "\(settings.memoryMiB) MiB of memory") },
+            { check(crate_config_set_balloon(config, true), "the memory balloon") },
+            {
+                guard settings.dynamicMiB > 0 else { return nil }
+                let bytes = UInt64(settings.dynamicMiB) << 20
+                return check(crate_config_set_dynamic_memory(config, bytes, bytes), "hotpluggable memory")
+            },
             { check(crate_config_set_jit_region(config, region.executable, region.writable, region.size), "the code region") },
             { check(crate_config_set_kernel(config, settings.kernel), "the kernel") },
             { check(crate_config_set_initrd(config, settings.initrd), "the initrd") },
             { check(crate_config_set_cmdline(config, settings.commandLine), "the kernel command line") },
-            { check(crate_config_add_disk(config, settings.disk, 0), "the disk") },
+            { check(crate_config_add_disk(config, settings.disk, CRATE_DISK_DISCARD), "the disk") },
             {
                 guard let seed = settings.seed else { return nil }
                 return check(crate_config_add_disk(config, seed, CRATE_DISK_READ_ONLY), "the first-boot settings")
@@ -343,6 +460,7 @@ final class MachineRunner {
         default: text = "The VM stopped: \(error ?? "crate gave no reason")."
         }
         AppLog.write("vm: \(text)")
+        stopWatching()
         memoryLog.stop()
         #if DEBUG
         debugHooks.stop()

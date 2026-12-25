@@ -11,12 +11,14 @@ on:
       - Scripts/build-*.sh
       - Scripts/patches/**
       - Scripts/check-patches.sh
+      - Scripts/fetch-crate.sh
       - .github/workflows/patches.yml
   pull_request:
     paths:
       - Scripts/build-*.sh
       - Scripts/patches/**
       - Scripts/check-patches.sh
+      - Scripts/fetch-crate.sh
       - .github/workflows/patches.yml
   workflow_dispatch:
 
@@ -29,4 +31,5 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - run: Scripts/fetch-crate.sh --check
       - run: Scripts/check-patches.sh

@@ -3,51 +3,59 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-# Fetch crate, the VM engine, as Frameworks/Crate.xcframework: the release of
-# github.com/oneamendez/crate pinned below, checked against its SHA-256, so
-# moving to another engine is a commit here. Imported in Swift as `CrateEngine`.
-# Scripts/build-crate.sh builds it from a checkout instead, for changing crate.
-#
-#     ./Scripts/fetch-crate.sh
-#
-# VERIFY_ATTESTATION=1 also checks, with gh, that crate's release workflow
-# built the zip (the ipa workflow sets it). CRATE_ZIP=path uses a zip made by
-# crate's tools/xcframework.sh instead of downloading, with CRATE_SHA256 its
-# hash, to try a build before it's released.
+# Build the pinned engine plus the performance patches. Never patch a
+# developer checkout. --check only verifies the series and works on Linux.
 set -euo pipefail
-
 VERSION=v0.2.0
-SHA256=b6dcd06a87a63de3d16eb6d0f02e70140e0ea26c16b7b19e8f6852fde514c519
-SHA256="${CRATE_SHA256:-$SHA256}"
-
+REV=cca0da32f559fbfa5adecc09635279d920f5db5a
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$REPO/Frameworks"
-if [ -z "${CRATE_ZIP:-}" ] && [ "$(cat "$DEST/Crate.version" 2>/dev/null)" = "$VERSION" ] \
-        && [ -d "$DEST/Crate.xcframework" ]; then
-    echo "crate $VERSION already in Frameworks/"
-    exit 0
-fi
-
+PATCHES=("$REPO"/Scripts/patches/crate/{jit,io,memory,scanout,scheduling,api}.patch)
+BUILD="$VERSION-$REV-$(cat "${PATCHES[@]}" | shasum -a 256 | cut -c1-12)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-if [ -n "${CRATE_ZIP:-}" ]; then
+
+if [[ -n ${CRATE_ZIP:-} && ${1:-} != --check ]]; then
+    # Allow a locally built compatible XCFramework with an explicit digest.
     cp "$CRATE_ZIP" "$WORK/Crate.xcframework.zip"
-    VERSION="$(basename "$CRATE_ZIP")"
+    echo "${CRATE_SHA256:?Set CRATE_SHA256 for CRATE_ZIP}  $WORK/Crate.xcframework.zip" | shasum -a 256 --check --quiet
+    if [[ ${VERIFY_ATTESTATION:-} == 1 ]]; then
+        gh attestation verify "$WORK/Crate.xcframework.zip" --repo oneamendez/crate \
+            --signer-workflow oneamendez/crate/.github/workflows/release.yml >/dev/null
+    fi
+    ditto -x -k "$WORK/Crate.xcframework.zip" "$WORK/out"
+    BUILD="local-$CRATE_SHA256"
 else
-    curl --fail --location --silent --show-error --output "$WORK/Crate.xcframework.zip" \
-        "https://github.com/oneamendez/crate/releases/download/$VERSION/Crate.xcframework.zip"
+    if [[ ${1:-} != --check && ${TEST_ENGINE:-0} != 1 && -d "$DEST/Crate.xcframework" &&
+          "$(cat "$DEST/Crate.version" 2>/dev/null)" == "$BUILD" ]]; then
+        echo "crate $BUILD already in Frameworks/"
+        exit 0
+    fi
+    git init -q "$WORK/src"
+    cd "$WORK/src"
+    git fetch --quiet --depth 1 https://github.com/oneamendez/crate "$REV"
+    git checkout --quiet --detach "$REV"
+    git apply --whitespace=error "${PATCHES[@]}"
+    if [[ ${1:-} == --check ]]; then
+        echo "Engine patches apply to $REV"
+        exit 0
+    fi
+    export PATH="$PATH:$HOME/.cargo/bin"
+    rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin
+    if [[ ${TEST_ENGINE:-0} == 1 ]]; then
+        cargo test --locked -p crate-jit -p crate-core -p crate-devices -p crate-host -p crate-virt -p crate-ffi -p crate-run
+    fi
+    tools/xcframework.sh "$WORK/out/Crate.xcframework" >/dev/null
 fi
-echo "$SHA256  $WORK/Crate.xcframework.zip" | shasum -a 256 --check --quiet
-if [ "${VERIFY_ATTESTATION:-}" = 1 ]; then
-    gh attestation verify "$WORK/Crate.xcframework.zip" --repo oneamendez/crate \
-        --signer-workflow oneamendez/crate/.github/workflows/release.yml >/dev/null
-    echo "crate $VERSION: attested by crate's release workflow"
-fi
-mkdir "$WORK/out"
-ditto -x -k "$WORK/Crate.xcframework.zip" "$WORK/out"
-[ -d "$WORK/out/Crate.xcframework" ] || { echo "no Crate.xcframework in the zip" >&2; exit 1; }
+
+for slice in ios-arm64 ios-arm64-simulator macos-arm64; do
+    header="$WORK/out/Crate.xcframework/$slice/Headers/CrateEngine/crate.h"
+    grep -q crate_machine_set_worker_qos "$header" && grep -q crate_gl_frame "$header" || {
+        echo "Missing performance APIs in $slice. Build the pinned patched engine." >&2
+        exit 1
+    }
+done
 mkdir -p "$DEST"
-rm -rf "$DEST/Crate.xcframework"
-mv "$WORK/out/Crate.xcframework" "$DEST/"
-echo "$VERSION" > "$DEST/Crate.version"
-echo "crate $VERSION in Frameworks/"
+rsync -a --delete "$WORK/out/Crate.xcframework/" "$DEST/Crate.xcframework/"
+echo "$BUILD" > "$DEST/Crate.version"
+echo "crate $BUILD in Frameworks/"

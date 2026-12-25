@@ -1,0 +1,1623 @@
+diff --git a/crates/crate-core/src/memory.rs b/crates/crate-core/src/memory.rs
+index 8636270..9cd8280 100644
+--- a/crates/crate-core/src/memory.rs
++++ b/crates/crate-core/src/memory.rs
+@@ -36,6 +36,9 @@ pub unsafe trait RamBlock: Send + Sync {
+     fn is_empty(&self) -> bool {
+         self.len() == 0
+     }
++    /// Advises the host OS that `[offset, offset + len)` no longer holds useful
++    /// data and its physical pages may be reclaimed while keeping the mapping.
++    fn reclaim(&self, _offset: usize, _len: usize) {}
+ }
+ 
+ /// RAM from the Rust heap, zeroed. For tests and for hosts with nothing better;
+@@ -90,7 +93,7 @@ pub struct MemoryRegion {
+     ptr: *mut u8,
+     len: u64,
+     /// Keeps the host memory alive as long as the region.
+-    _block: Arc<dyn RamBlock>,
++    block: Arc<dyn RamBlock>,
+ }
+ 
+ // SAFETY: the pointer is the block's own, valid for the block's life (which
+@@ -160,7 +163,7 @@ impl GuestMemory {
+                 guest_base,
+                 ptr: block.as_ptr(),
+                 len: block.len() as u64,
+-                _block: block,
++                block,
+             })
+             .collect();
+         regions.sort_by_key(|r| r.guest_base);
+@@ -212,6 +215,22 @@ impl GuestMemory {
+             .ok_or(MemoryError { addr, len })
+     }
+ 
++    /// Advises the host OS that guest RAM in `[addr, addr + len)` may be
++    /// reclaimed while keeping its mapping. Returns false for spans outside a
++    /// single RAM region (including host windows).
++    pub fn reclaim(&self, addr: u64, len: u64) -> bool {
++        if len == 0 {
++            return true;
++        }
++        let Some(region) = self.regions.iter().find(|r| r.contains(addr, len)) else {
++            return false;
++        };
++        region
++            .block
++            .reclaim((addr - region.guest_base) as usize, len as usize);
++        true
++    }
++
+     /// The host address of `len` bytes at guest address `addr`, if they all lie
+     /// in one region.
+     pub fn host_range(&self, addr: u64, len: u64) -> MemoryResult<*mut u8> {
+@@ -357,4 +376,40 @@ mod tests {
+         let b: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x4000).unwrap());
+         assert!(GuestMemory::new(vec![(0x0, a), (0x4000, b)]).is_err());
+     }
++
++    #[test]
++    fn reclaim_delegates_to_region_and_rejects_bad_spans() {
++        use std::sync::Mutex;
++
++        struct RecordingRam {
++            inner: HeapRam,
++            calls: Arc<Mutex<Vec<(usize, usize)>>>,
++        }
++        // SAFETY: delegates directly to `HeapRam`.
++        unsafe impl RamBlock for RecordingRam {
++            fn as_ptr(&self) -> *mut u8 {
++                self.inner.as_ptr()
++            }
++            fn len(&self) -> usize {
++                self.inner.len()
++            }
++            fn reclaim(&self, offset: usize, len: usize) {
++                self.calls.lock().unwrap().push((offset, len));
++            }
++        }
++
++        let calls = Arc::new(Mutex::new(Vec::new()));
++        let ram: Arc<dyn RamBlock> = Arc::new(RecordingRam {
++            inner: HeapRam::new(0x10000).unwrap(),
++            calls: calls.clone(),
++        });
++        let w = HostWindow::new(0x30000, 0x4000).unwrap();
++        let mem = GuestMemory::with_windows(vec![(0x10000, ram)], vec![w]).unwrap();
++        assert!(mem.reclaim(0x12000, 0x4000));
++        assert!(mem.reclaim(0x12000, 0));
++        assert!(!mem.reclaim(0x0, 0x1000));
++        assert!(!mem.reclaim(0x1f000, 0x2000));
++        assert!(!mem.reclaim(0x30000, 0x1000));
++        assert_eq!(*calls.lock().unwrap(), vec![(0x2000, 0x4000)]);
++    }
+ }
+diff --git a/crates/crate-devices/src/virtio/balloon.rs b/crates/crate-devices/src/virtio/balloon.rs
+new file mode 100644
+index 0000000..1a6d6cb
+--- /dev/null
++++ b/crates/crate-devices/src/virtio/balloon.rs
+@@ -0,0 +1,607 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++//! A traditional virtio memory balloon device (VIRTIO 1.2, section 5.5) with
++//! inflate/deflate queues and free-page reporting (`VIRTIO_BALLOON_F_REPORTING`).
++//!
++//! Balloon units are always 4 KiB (`PFN << 12`). When the host page size is
++//! larger (such as 16 KiB on Apple silicon), `PageTracker` waits until every
++//! 4 KiB subpage inside a host page is inflated before advising the host OS
++//! to reclaim that host page. Contiguous completed host pages are coalesced
++//! in bounded batches before calling `GuestMemory::reclaim`.
++
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Arc, Mutex};
++
++use crate_core::memory::GuestMemory;
++
++use super::queue::Descriptor;
++use super::{
++    Activation, F_INDIRECT_DESC, F_VERSION_1, ID_BALLOON, Interrupt, VirtioDevice,
++    read_config_bytes,
++};
++
++const F_MUST_TELL_HOST: u64 = 1;
++const F_DEFLATE_ON_OOM: u64 = 1 << 2;
++const F_REPORTING: u64 = 1 << 5;
++
++const PFN_SHIFT: u32 = 12;
++const GUEST_PAGE_SIZE: usize = 1 << PFN_SHIFT;
++const QUEUE_SIZE: u16 = 128;
++const QUEUE_INFLATE: u16 = 0;
++const QUEUE_DEFLATE: u16 = 1;
++// Linux virtio-mmio numbers only present queues. With no statistics or
++// free-page hints it uses 2. Also accept the fixed index in VIRTIO 1.2.
++const QUEUE_REPORTING: u16 = 2;
++const QUEUE_REPORTING_FIXED: u16 = 4;
++const MAX_QUEUES: [u16; 5] = [QUEUE_SIZE, QUEUE_SIZE, QUEUE_SIZE, 0, QUEUE_SIZE];
++
++struct Shared {
++    num_pages: AtomicU32,
++    actual_pages: AtomicU32,
++    interrupt: Mutex<Option<Arc<Interrupt>>>,
++}
++
++/// Thread-safe handle to steer a [`Balloon`] from the host.
++#[derive(Clone)]
++pub struct BalloonControl {
++    shared: Arc<Shared>,
++}
++
++impl BalloonControl {
++    /// Sets the target balloon size in 4 KiB guest pages, raising a config
++    /// change interrupt if the target changed and the device is active.
++    pub fn set_target_pages(&self, pages: u32) {
++        let prev = self.shared.num_pages.swap(pages, Ordering::AcqRel);
++        if prev != pages {
++            if let Some(interrupt) = self.shared.interrupt.lock().unwrap().as_ref() {
++                interrupt.signal_config();
++            }
++        }
++    }
++
++    /// Sets the target balloon size in bytes, rounded down to 4 KiB pages.
++    pub fn set_target_bytes(&self, bytes: u64) {
++        let pages = (bytes >> PFN_SHIFT).min(u32::MAX as u64) as u32;
++        self.set_target_pages(pages);
++    }
++
++    /// Host-requested target size in 4 KiB guest pages.
++    pub fn target_pages(&self) -> u32 {
++        self.shared.num_pages.load(Ordering::Acquire)
++    }
++
++    /// Guest-reported inflated size in 4 KiB guest pages.
++    pub fn actual_pages(&self) -> u32 {
++        self.shared.actual_pages.load(Ordering::Acquire)
++    }
++}
++
++/// One bit per 4 KiB of RAM, allocated only when inflation starts. A map
++/// indexed by guest PFN would grow on the very path that needs memory.
++struct RegionBits {
++    base: u64,
++    len: u64,
++    bits: Vec<u64>,
++}
++
++#[derive(Default)]
++struct PageTracker {
++    regions: Vec<RegionBits>,
++}
++
++impl PageTracker {
++    fn update(&mut self, memory: &GuestMemory, addr: u64, page: u64, inflate: bool) -> Option<u64> {
++        if self.regions.is_empty() {
++            if !inflate {
++                return None;
++            }
++            for region in memory.regions() {
++                self.regions.push(RegionBits {
++                    base: region.guest_base(),
++                    len: region.size(),
++                    bits: vec![0; region.size().div_ceil(64 << PFN_SHIFT) as usize],
++                });
++            }
++        }
++        let units = page >> PFN_SHIFT;
++        for region in &mut self.regions {
++            let offset = addr.wrapping_sub(region.base);
++            if offset >= region.len || offset % GUEST_PAGE_SIZE as u64 != 0 {
++                continue;
++            }
++            let Some(word) = region.bits.get_mut((offset >> (PFN_SHIFT + 6)) as usize) else {
++                continue;
++            };
++            let bit = (offset >> PFN_SHIFT) & 63;
++            let mask = ((1u64 << units) - 1) << (bit & !(units - 1));
++            let old = *word;
++            if inflate {
++                *word |= 1 << bit;
++                if old != *word && *word & mask == mask {
++                    return Some(region.base + (offset & !(page - 1)));
++                }
++            } else {
++                *word &= !(1 << bit);
++            }
++            break;
++        }
++        None
++    }
++}
++
++pub struct Balloon {
++    shared: Arc<Shared>,
++    active: Option<Activation>,
++    page: u64,
++    tracker: PageTracker,
++    descriptors: Vec<Descriptor>,
++    completed: Vec<u64>,
++}
++
++impl Balloon {
++    /// Host page size is supplied by the RAM backend, not the guest.
++    pub fn new(host_page_size: usize) -> (Self, BalloonControl) {
++        let shared = Arc::new(Shared {
++            num_pages: AtomicU32::new(0),
++            actual_pages: AtomicU32::new(0),
++            interrupt: Mutex::new(None),
++        });
++        let control = BalloonControl {
++            shared: shared.clone(),
++        };
++        let device = Balloon {
++            shared,
++            active: None,
++            page: host_page_size
++                .clamp(GUEST_PAGE_SIZE, 65536)
++                .next_power_of_two() as u64,
++            tracker: PageTracker::default(),
++            descriptors: Vec::with_capacity(32),
++            completed: Vec::with_capacity(256),
++        };
++        (device, control)
++    }
++}
++
++fn reclaim_runs(memory: &GuestMemory, pages: &mut Vec<u64>, page: u64) {
++    pages.sort_unstable();
++    let mut iter = pages.drain(..);
++    let Some(mut start) = iter.next() else { return };
++    let mut end = start + page;
++    for addr in iter {
++        if addr > end {
++            memory.reclaim(start, end - start);
++            start = addr;
++        }
++        end = addr + page;
++    }
++    memory.reclaim(start, end - start);
++}
++
++impl PageTracker {
++    fn process(
++        &mut self,
++        memory: &GuestMemory,
++        descriptors: &[Descriptor],
++        page: u64,
++        inflate: bool,
++        completed: &mut Vec<u64>,
++    ) {
++        // PFNs may straddle descriptors. Read a bounded batch at a time.
++        let mut buf = [0u8; 1024];
++        let mut pending = 0;
++        for d in descriptors {
++            if d.writable || memory.host_range(d.addr, d.len as u64).is_err() {
++                break;
++            }
++            let mut offset = 0;
++            while offset < d.len as usize {
++                let take = (d.len as usize - offset).min(buf.len() - pending);
++                if memory
++                    .read(d.addr + offset as u64, &mut buf[pending..pending + take])
++                    .is_err()
++                {
++                    break;
++                }
++                offset += take;
++                let len = pending + take;
++                for bytes in buf[..len].chunks_exact(4) {
++                    let addr = (u32::from_le_bytes(bytes.try_into().unwrap()) as u64) << PFN_SHIFT;
++                    if memory.host_range(addr, GUEST_PAGE_SIZE as u64).is_err() {
++                        continue;
++                    }
++                    if page == GUEST_PAGE_SIZE as u64 {
++                        if inflate {
++                            completed.push(addr);
++                        }
++                    } else if let Some(base) = self.update(memory, addr, page, inflate) {
++                        completed.push(base);
++                    }
++                    if completed.len() == 256 {
++                        reclaim_runs(memory, completed, page);
++                    }
++                }
++                pending = len % 4;
++                buf.copy_within(len - pending..len, 0);
++            }
++        }
++        reclaim_runs(memory, completed, page);
++    }
++}
++
++impl VirtioDevice for Balloon {
++    fn device_id(&self) -> u32 {
++        ID_BALLOON
++    }
++
++    fn features(&self) -> u64 {
++        F_VERSION_1 | F_INDIRECT_DESC | F_MUST_TELL_HOST | F_DEFLATE_ON_OOM | F_REPORTING
++    }
++
++    fn queue_max_sizes(&self) -> &[u16] {
++        &MAX_QUEUES
++    }
++
++    fn read_config(&self, offset: u64, data: &mut [u8]) {
++        let mut cfg = [0u8; 8];
++        cfg[0..4].copy_from_slice(&self.shared.num_pages.load(Ordering::Acquire).to_le_bytes());
++        cfg[4..8].copy_from_slice(
++            &self
++                .shared
++                .actual_pages
++                .load(Ordering::Acquire)
++                .to_le_bytes(),
++        );
++        read_config_bytes(&cfg, offset, data);
++    }
++
++    fn write_config(&mut self, offset: u64, data: &[u8]) {
++        let mut actual = self
++            .shared
++            .actual_pages
++            .load(Ordering::Acquire)
++            .to_le_bytes();
++        let mut changed = false;
++        for (i, &byte) in data.iter().enumerate() {
++            let at = offset.saturating_add(i as u64);
++            if (4..8).contains(&at) {
++                actual[(at - 4) as usize] = byte;
++                changed = true;
++            }
++        }
++        if changed {
++            self.shared
++                .actual_pages
++                .store(u32::from_le_bytes(actual), Ordering::Release);
++        }
++    }
++
++    fn activate(&mut self, activation: Activation) {
++        let mut irq = self.shared.interrupt.lock().unwrap();
++        *irq = Some(activation.interrupt.clone());
++        if self.shared.num_pages.load(Ordering::Acquire) != 0 {
++            activation.interrupt.signal_config();
++        }
++        self.active = Some(activation);
++    }
++
++    fn notify(&mut self, index: u16) {
++        let Some(active) = &mut self.active else {
++            return;
++        };
++        let reporting = match index {
++            QUEUE_INFLATE | QUEUE_DEFLATE => false,
++            QUEUE_REPORTING | QUEUE_REPORTING_FIXED if active.features & F_REPORTING != 0 => true,
++            _ => return,
++        };
++        let Some(queue) = active.queues.get_mut(index as usize) else {
++            return;
++        };
++        let mut used = false;
++        while let Ok(Some(head)) = queue.pop_into(&mut self.descriptors) {
++            if reporting {
++                for d in &self.descriptors {
++                    if d.writable && d.len != 0 {
++                        active.memory.reclaim(d.addr, d.len as u64);
++                    }
++                }
++            } else if active.features & F_MUST_TELL_HOST != 0 || self.page == GUEST_PAGE_SIZE as u64
++            {
++                // Without MUST_TELL_HOST a subpage can already be in use
++                // again before its deflate notification reaches us.
++                self.tracker.process(
++                    &active.memory,
++                    &self.descriptors,
++                    self.page,
++                    index == QUEUE_INFLATE,
++                    &mut self.completed,
++                );
++            }
++            if queue.add_used(head, 0).is_err() {
++                break;
++            }
++            used = true;
++        }
++        if used && queue.needs_interrupt() {
++            active.interrupt.signal_used();
++        }
++    }
++
++    fn reset(&mut self) {
++        self.active = None;
++        *self.shared.interrupt.lock().unwrap() = None;
++        self.tracker = PageTracker::default();
++        self.shared.actual_pages.store(0, Ordering::Release);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate_core::irq::{InterruptController, IrqLine};
++    use crate_core::memory::{HeapRam, RamBlock};
++    type Reclaims = Arc<Mutex<Vec<(usize, usize)>>>;
++
++    struct RecordingRam {
++        inner: HeapRam,
++        reclaimed: Arc<Mutex<Vec<(usize, usize)>>>,
++    }
++
++    // SAFETY: delegates directly to `HeapRam`.
++    unsafe impl RamBlock for RecordingRam {
++        fn as_ptr(&self) -> *mut u8 {
++            self.inner.as_ptr()
++        }
++        fn len(&self) -> usize {
++            self.inner.len()
++        }
++        fn reclaim(&self, offset: usize, len: usize) {
++            self.reclaimed.lock().unwrap().push((offset, len));
++        }
++    }
++
++    struct SinkIrq(Arc<Mutex<Vec<bool>>>);
++    impl InterruptController for SinkIrq {
++        fn set_spi(&self, _spi: u32, level: bool) {
++            self.0.lock().unwrap().push(level);
++        }
++        fn set_ppi(&self, _cpu: usize, _ppi: u32, _level: bool) {}
++    }
++
++    use super::super::queue::{Queue, QueueConfig, testing as qtest};
++
++    fn setup(
++        host_page_size: usize,
++        ram_size: usize,
++        features: u64,
++    ) -> (
++        Balloon,
++        BalloonControl,
++        Arc<GuestMemory>,
++        Arc<Interrupt>,
++        Reclaims,
++    ) {
++        let reclaimed = Arc::new(Mutex::new(Vec::new()));
++        let ram: Arc<dyn RamBlock> = Arc::new(RecordingRam {
++            inner: HeapRam::new(ram_size).unwrap(),
++            reclaimed: reclaimed.clone(),
++        });
++        let memory = Arc::new(GuestMemory::new(vec![(qtest::RAM_BASE, ram)]).unwrap());
++        let (mut balloon, control) = Balloon::new(host_page_size);
++        let levels = Arc::new(Mutex::new(Vec::new()));
++        let irq = IrqLine::new(Arc::new(SinkIrq(levels)), 16);
++        let interrupt = Interrupt::new(irq);
++        let queues = (0..5u64)
++            .map(|i| {
++                let base = qtest::RAM_BASE + i * 0x4000;
++                Queue::new(
++                    memory.clone(),
++                    QueueConfig {
++                        size: 16,
++                        ready: true,
++                        desc: base,
++                        driver: base + 0x1000,
++                        device: base + 0x2000,
++                    },
++                )
++            })
++            .collect();
++        balloon.activate(Activation {
++            memory: memory.clone(),
++            queues,
++            interrupt: interrupt.clone(),
++            features,
++        });
++        (balloon, control, memory, interrupt, reclaimed)
++    }
++
++    fn post_desc(memory: &GuestMemory, q: u64, slot: u16, addr: u64, len: u32, writable: bool) {
++        let base = qtest::RAM_BASE + q * 0x4000;
++        let desc = base + slot as u64 * 16;
++        memory.write_u64(desc, addr).unwrap();
++        memory.write_u32(desc + 8, len).unwrap();
++        memory
++            .write_u16(desc + 12, if writable { 2 } else { 0 })
++            .unwrap();
++        memory.write_u16(desc + 14, 0).unwrap();
++        let avail_idx = memory.read_u16(base + 0x1002).unwrap();
++        memory
++            .write_u16(base + 0x1004 + (avail_idx % 16) as u64 * 2, slot)
++            .unwrap();
++        memory
++            .store_u16_release(base + 0x1002, avail_idx.wrapping_add(1))
++            .unwrap();
++    }
++
++    fn used_idx(memory: &GuestMemory, q: u64) -> u16 {
++        let base = qtest::RAM_BASE + q * 0x4000;
++        memory.load_u16_acquire(base + 0x2002).unwrap()
++    }
++
++    fn post_pfns(memory: &GuestMemory, q: u64, slot: u16, buf_addr: u64, pfns: &[u32]) {
++        for (i, &pfn) in pfns.iter().enumerate() {
++            memory.write_u32(buf_addr + i as u64 * 4, pfn).unwrap();
++        }
++        post_desc(memory, q, slot, buf_addr, (pfns.len() * 4) as u32, false);
++    }
++
++    #[test]
++    fn no_tracking_without_ordered_deflation_or_reporting_without_negotiation() {
++        let (mut device, _, mem, _, reclaimed) = setup(16384, 0x10_0000, F_VERSION_1);
++        let first = ((qtest::RAM_BASE + 0x20000) >> PFN_SHIFT) as u32;
++        post_pfns(
++            &mem,
++            0,
++            0,
++            qtest::DATA,
++            &[first, first + 1, first + 2, first + 3],
++        );
++        device.notify(0);
++        assert_eq!(used_idx(&mem, 0), 1);
++        post_desc(&mem, 2, 0, qtest::RAM_BASE + 0x20000, 16384, true);
++        device.notify(2);
++        assert_eq!(used_idx(&mem, 2), 0);
++        assert!(reclaimed.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn four_k_host_and_fixed_reporting_index_ignore_invalid_ranges() {
++        let (mut device, _, mem, _, reclaimed) = setup(4096, 0x10_0000, F_VERSION_1 | F_REPORTING);
++        let first = ((qtest::RAM_BASE + 0x20000) >> PFN_SHIFT) as u32;
++        post_pfns(&mem, 0, 0, qtest::DATA, &[first + 1, first, u32::MAX]);
++        device.notify(0);
++        post_desc(&mem, 4, 0, qtest::RAM_BASE + 0x30000, 4096, false);
++        post_desc(&mem, 4, 1, qtest::RAM_BASE + 0x40000, 4096, true);
++        post_desc(&mem, 4, 2, u64::MAX - 4, 4096, true);
++        device.notify(4);
++        assert_eq!(used_idx(&mem, 4), 3);
++        assert_eq!(
++            *reclaimed.lock().unwrap(),
++            vec![(0x20000, 8192), (0x40000, 4096)]
++        );
++    }
++
++    #[test]
++    fn subpage_tracking_and_coalescing_on_16k_host() {
++        let (mut balloon, _, memory, _, reclaimed) = setup(
++            16384,
++            0x10_0000,
++            F_VERSION_1 | F_MUST_TELL_HOST | F_REPORTING,
++        );
++        let pfn0 = ((qtest::RAM_BASE + 0x20000) >> 12) as u32;
++        let data = qtest::RAM_BASE + 0x10000;
++
++        // 3 of 4 subpages in a 16 KiB host page: no reclaim.
++        post_pfns(&memory, 0, 0, data, &[pfn0, pfn0 + 1, pfn0 + 2]);
++        balloon.notify(QUEUE_INFLATE);
++        assert!(reclaimed.lock().unwrap().is_empty());
++        assert_eq!(used_idx(&memory, 0), 1);
++
++        // 4th subpage completes the host page -> exact 16 KiB reclaim.
++        post_pfns(&memory, 0, 1, data + 0x100, &[pfn0 + 3]);
++        balloon.notify(QUEUE_INFLATE);
++        assert_eq!(*reclaimed.lock().unwrap(), vec![(0x20000, 0x4000)]);
++        reclaimed.lock().unwrap().clear();
++
++        // 8 contiguous 4 KiB pages (two 16 KiB host pages) coalesce into one 32 KiB reclaim.
++        let pfns: Vec<u32> = (0..8).map(|i| pfn0 + 4 + i).collect();
++        post_pfns(&memory, 0, 2, data + 0x200, &pfns);
++        balloon.notify(QUEUE_INFLATE);
++        assert_eq!(*reclaimed.lock().unwrap(), vec![(0x24000, 0x8000)]);
++    }
++
++    #[test]
++    fn deflate_prevents_and_re_enables_reclaim() {
++        let (mut balloon, _, memory, _, reclaimed) = setup(
++            16384,
++            0x10_0000,
++            F_VERSION_1 | F_MUST_TELL_HOST | F_REPORTING,
++        );
++        let pfn0 = ((qtest::RAM_BASE + 0x20000) >> 12) as u32;
++        let data = qtest::RAM_BASE + 0x10000;
++
++        post_pfns(&memory, 0, 0, data, &[pfn0, pfn0 + 1, pfn0 + 2]);
++        balloon.notify(QUEUE_INFLATE);
++        // Deflate subpage 1 before subpage 3 arrives.
++        post_pfns(&memory, 1, 0, data + 0x100, &[pfn0 + 1]);
++        balloon.notify(QUEUE_DEFLATE);
++        post_pfns(&memory, 0, 1, data + 0x200, &[pfn0 + 3]);
++        balloon.notify(QUEUE_INFLATE);
++        assert!(reclaimed.lock().unwrap().is_empty());
++
++        // Re-inflate subpage 1 -> now full -> reclaim once.
++        post_pfns(&memory, 0, 2, data + 0x300, &[pfn0 + 1]);
++        balloon.notify(QUEUE_INFLATE);
++        assert_eq!(*reclaimed.lock().unwrap(), vec![(0x20000, 0x4000)]);
++        reclaimed.lock().unwrap().clear();
++
++        // Deflate and re-inflate subpage 0 -> transitions to full again -> reclaims again.
++        post_pfns(&memory, 1, 1, data + 0x400, &[pfn0]);
++        balloon.notify(QUEUE_DEFLATE);
++        post_pfns(&memory, 0, 3, data + 0x500, &[pfn0]);
++        balloon.notify(QUEUE_INFLATE);
++        assert_eq!(*reclaimed.lock().unwrap(), vec![(0x20000, 0x4000)]);
++    }
++
++    #[test]
++    fn reporting_vq_reclaims_writable_blocks() {
++        let (mut balloon, _, memory, _, reclaimed) = setup(
++            16384,
++            0x40_0000,
++            F_VERSION_1 | F_MUST_TELL_HOST | F_REPORTING,
++        );
++        post_desc(&memory, 2, 0, qtest::RAM_BASE + 0x20_0000, 0x20_0000, true);
++        balloon.notify(QUEUE_REPORTING);
++        assert_eq!(*reclaimed.lock().unwrap(), vec![(0x20_0000, 0x20_0000)]);
++        assert_eq!(used_idx(&memory, 2), 1);
++    }
++
++    #[test]
++    fn reset_forgets_partial_pages_and_replays_pending_targets() {
++        let (mut device, control, mem, interrupt, reclaimed) =
++            setup(16384, 0x10_0000, F_VERSION_1 | F_MUST_TELL_HOST);
++        let first = ((qtest::RAM_BASE + 0x20000) >> PFN_SHIFT) as u32;
++        post_pfns(&mem, 0, 0, qtest::DATA, &[first, first + 1, first + 2]);
++        device.notify(0);
++        let active = device.active.take().unwrap();
++        device.reset();
++        control.set_target_pages(10);
++        assert_eq!(interrupt.config_generation(), 0);
++        device.activate(active);
++        control.set_target_pages(10);
++        assert_eq!(interrupt.config_generation(), 1);
++        post_pfns(&mem, 0, 1, qtest::DATA, &[first + 3]);
++        device.notify(0);
++        assert!(reclaimed.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn config_space_interrupt_and_generation() {
++        let (mut balloon, control, _, interrupt, _) = setup(
++            16384,
++            0x10_0000,
++            F_VERSION_1 | F_MUST_TELL_HOST | F_REPORTING,
++        );
++        assert_eq!(interrupt.config_generation(), 0);
++        control.set_target_bytes(64 << 20);
++        assert_eq!(control.target_pages(), 16384);
++        assert_eq!(interrupt.config_generation(), 1);
++        assert_ne!(interrupt.status() & super::super::INT_CONFIG_CHANGE, 0);
++
++        let mut buf = [0u8; 8];
++        balloon.read_config(0, &mut buf);
++        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 16384);
++        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 0);
++
++        balloon.write_config(4, &1234u32.to_le_bytes());
++        assert_eq!(control.actual_pages(), 1234);
++        balloon.read_config(4, &mut buf[4..8]);
++        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 1234);
++
++        balloon.reset();
++        assert_eq!(control.actual_pages(), 0);
++        assert_eq!(control.target_pages(), 16384);
++    }
++}
+diff --git a/crates/crate-devices/src/virtio/mem.rs b/crates/crate-devices/src/virtio/mem.rs
+new file mode 100644
+index 0000000..1ae5c11
+--- /dev/null
++++ b/crates/crate-devices/src/virtio/mem.rs
+@@ -0,0 +1,688 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++//! A virtio memory device (OASIS VIRTIO 1.3, section 5.15) that dynamically
++//! plugs and unplugs contiguous 2 MiB memory blocks inside a guest physical
++//! address region.
++//!
++//! Because every unplugged block is at least 2 MiB and block-aligned, calling
++//! `GuestMemory::reclaim` on unplug reclaims complete host pages even when the
++//! host page size (such as 16 KiB on Apple silicon) is larger than the guest's
++//! 4 KiB page size.
++
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++
++use crate_core::memory::GuestMemory;
++
++use super::queue::Descriptor;
++use super::{
++    Activation, F_EVENT_IDX, F_INDIRECT_DESC, F_VERSION_1, ID_MEM, Interrupt, VirtioDevice,
++    read_config_bytes,
++};
++
++/// Block granularity exposed to the guest (2 MiB).
++pub const BLOCK_SIZE: u64 = 2 << 20;
++/// Alignment required for the device region size (128 MiB: arm64 4K section size).
++pub const REGION_ALIGN: u64 = 128 << 20;
++
++const QUEUE_SIZE: u16 = 128;
++const MAX_QUEUES: [u16; 1] = [QUEUE_SIZE];
++
++const REQ_SIZE: usize = 24;
++const RESP_SIZE: usize = 16;
++const CONFIG_SIZE: usize = 56;
++
++const REQ_PLUG: u16 = 0;
++const REQ_UNPLUG: u16 = 1;
++const REQ_UNPLUG_ALL: u16 = 2;
++const REQ_STATE: u16 = 3;
++
++const RESP_ACK: u16 = 0;
++const RESP_NACK: u16 = 1;
++const RESP_ERROR: u16 = 3;
++
++const STATE_PLUGGED: u16 = 0;
++const STATE_UNPLUGGED: u16 = 1;
++const STATE_MIXED: u16 = 2;
++
++struct Shared {
++    addr: u64,
++    region_size: u64,
++    usable_region_size: u64,
++    plugged_size: AtomicU64,
++    requested_size: AtomicU64,
++    interrupt: Mutex<Option<Arc<Interrupt>>>,
++}
++
++/// Thread-safe handle to steer a [`VirtioMem`] device from the host.
++#[derive(Clone)]
++pub struct MemControl {
++    shared: Arc<Shared>,
++}
++
++impl MemControl {
++    /// Sets the requested size in bytes, clamped to `region_size` and rounded
++    /// down to a multiple of [`BLOCK_SIZE`]. Raises a config-change interrupt
++    /// if the rounded target changed and the device is active.
++    pub fn set_requested_bytes(&self, bytes: u64) -> u64 {
++        let target = bytes.min(self.shared.region_size) / BLOCK_SIZE * BLOCK_SIZE;
++        let prev = self.shared.requested_size.swap(target, Ordering::AcqRel);
++        if prev != target {
++            if let Some(interrupt) = self.shared.interrupt.lock().unwrap().as_ref() {
++                interrupt.signal_config();
++            }
++        }
++        target
++    }
++
++    /// Host-requested size in bytes.
++    pub fn requested_bytes(&self) -> u64 {
++        self.shared.requested_size.load(Ordering::Acquire)
++    }
++
++    /// Currently plugged size in bytes.
++    pub fn plugged_bytes(&self) -> u64 {
++        self.shared.plugged_size.load(Ordering::Acquire)
++    }
++
++    /// Maximum size of the dynamic memory region in bytes.
++    pub fn region_size(&self) -> u64 {
++        self.shared.region_size
++    }
++
++    /// Block granularity in bytes.
++    pub fn block_size(&self) -> u64 {
++        BLOCK_SIZE
++    }
++}
++
++pub struct VirtioMem {
++    shared: Arc<Shared>,
++    active: Option<Activation>,
++    /// One bit per [`BLOCK_SIZE`] block in `[addr, addr + region_size)`.
++    plugged: Vec<u64>,
++    descriptors: Vec<Descriptor>,
++}
++
++impl VirtioMem {
++    /// Creates a new `virtio-mem` device covering `[addr, addr + region_size)`
++    /// with an initial host-requested size of `initial_requested` bytes.
++    ///
++    /// # Panics
++    ///
++    /// Panics if `region_size` is zero, or if `addr` or `region_size` is not
++    /// aligned to [`BLOCK_SIZE`].
++    pub fn new(addr: u64, region_size: u64, initial_requested: u64) -> (Self, MemControl) {
++        assert!(region_size > 0, "virtio-mem region_size must be non-zero");
++        assert!(
++            addr % BLOCK_SIZE == 0,
++            "virtio-mem addr {addr:#x} must be 2 MiB aligned"
++        );
++        assert!(
++            region_size % BLOCK_SIZE == 0,
++            "virtio-mem region_size {region_size:#x} must be 2 MiB aligned"
++        );
++        assert!(
++            addr.checked_add(region_size).is_some(),
++            "virtio-mem region overflows u64"
++        );
++        let nb_blocks = (region_size / BLOCK_SIZE) as usize;
++        let requested = initial_requested.min(region_size) / BLOCK_SIZE * BLOCK_SIZE;
++        let shared = Arc::new(Shared {
++            addr,
++            region_size,
++            usable_region_size: region_size,
++            plugged_size: AtomicU64::new(0),
++            requested_size: AtomicU64::new(requested),
++            interrupt: Mutex::new(None),
++        });
++        let control = MemControl {
++            shared: shared.clone(),
++        };
++        let device = VirtioMem {
++            shared,
++            active: None,
++            plugged: vec![0; nb_blocks.div_ceil(64)],
++            descriptors: Vec::with_capacity(8),
++        };
++        (device, control)
++    }
++
++    fn is_plugged(&self, block: usize) -> bool {
++        (self.plugged[block / 64] >> (block % 64)) & 1 != 0
++    }
++
++    fn set_plugged(&mut self, block: usize, value: bool) {
++        let word = &mut self.plugged[block / 64];
++        let mask = 1u64 << (block % 64);
++        if value {
++            *word |= mask;
++        } else {
++            *word &= !mask;
++        }
++    }
++
++    /// Validates `[addr, addr + nb_blocks * BLOCK_SIZE)` against `[base, base + limit)`
++    /// and returns `(first_block, count)`.
++    fn validate_range(&self, addr: u64, nb_blocks: u16, limit: u64) -> Option<(usize, usize)> {
++        if nb_blocks == 0 || addr % BLOCK_SIZE != 0 {
++            return None;
++        }
++        let offset = addr.checked_sub(self.shared.addr)?;
++        let len = (nb_blocks as u64).checked_mul(BLOCK_SIZE)?;
++        let end = offset.checked_add(len)?;
++        if end > limit {
++            return None;
++        }
++        Some(((offset / BLOCK_SIZE) as usize, nb_blocks as usize))
++    }
++
++    fn handle_request(&mut self, memory: &GuestMemory, req: &[u8; REQ_SIZE]) -> (u16, u16) {
++        let req_type = u16::from_le_bytes(req[0..2].try_into().unwrap());
++        let addr = u64::from_le_bytes(req[8..16].try_into().unwrap());
++        let nb_blocks = u16::from_le_bytes(req[16..18].try_into().unwrap());
++        match req_type {
++            REQ_PLUG => {
++                let Some((first, count)) =
++                    self.validate_range(addr, nb_blocks, self.shared.usable_region_size)
++                else {
++                    return (RESP_ERROR, 0);
++                };
++                for block in first..first + count {
++                    if self.is_plugged(block) {
++                        return (RESP_ERROR, 0);
++                    }
++                }
++                let add_bytes = count as u64 * BLOCK_SIZE;
++                let plugged = self.shared.plugged_size.load(Ordering::Acquire);
++                let requested = self.shared.requested_size.load(Ordering::Acquire);
++                if plugged.saturating_add(add_bytes) > requested {
++                    return (RESP_NACK, 0);
++                }
++                for block in first..first + count {
++                    self.set_plugged(block, true);
++                }
++                self.shared
++                    .plugged_size
++                    .store(plugged + add_bytes, Ordering::Release);
++                (RESP_ACK, 0)
++            }
++            REQ_UNPLUG => {
++                let Some((first, count)) =
++                    self.validate_range(addr, nb_blocks, self.shared.region_size)
++                else {
++                    return (RESP_ERROR, 0);
++                };
++                for block in first..first + count {
++                    if !self.is_plugged(block) {
++                        return (RESP_ERROR, 0);
++                    }
++                }
++                for block in first..first + count {
++                    self.set_plugged(block, false);
++                }
++                let sub_bytes = count as u64 * BLOCK_SIZE;
++                let plugged = self.shared.plugged_size.load(Ordering::Acquire);
++                self.shared
++                    .plugged_size
++                    .store(plugged.saturating_sub(sub_bytes), Ordering::Release);
++                memory.reclaim(addr, sub_bytes);
++                (RESP_ACK, 0)
++            }
++            REQ_UNPLUG_ALL => {
++                self.plugged.fill(0);
++                self.shared.plugged_size.store(0, Ordering::Release);
++                memory.reclaim(self.shared.addr, self.shared.region_size);
++                (RESP_ACK, 0)
++            }
++            REQ_STATE => {
++                let Some((first, count)) =
++                    self.validate_range(addr, nb_blocks, self.shared.region_size)
++                else {
++                    return (RESP_ERROR, 0);
++                };
++                let mut seen_plugged = false;
++                let mut seen_unplugged = false;
++                for block in first..first + count {
++                    if self.is_plugged(block) {
++                        seen_plugged = true;
++                    } else {
++                        seen_unplugged = true;
++                    }
++                    if seen_plugged && seen_unplugged {
++                        return (RESP_ACK, STATE_MIXED);
++                    }
++                }
++                let state = if seen_plugged {
++                    STATE_PLUGGED
++                } else {
++                    STATE_UNPLUGGED
++                };
++                (RESP_ACK, state)
++            }
++            _ => (RESP_ERROR, 0),
++        }
++    }
++}
++
++fn read_exact_descriptors(
++    memory: &GuestMemory,
++    descriptors: &[Descriptor],
++    out: &mut [u8],
++) -> bool {
++    let mut done = 0;
++    for d in descriptors {
++        if d.writable {
++            continue;
++        }
++        let take = (d.len as usize).min(out.len() - done);
++        if take == 0 {
++            break;
++        }
++        if memory.read(d.addr, &mut out[done..done + take]).is_err() {
++            return false;
++        }
++        done += take;
++        if done == out.len() {
++            return true;
++        }
++    }
++    done == out.len()
++}
++
++fn write_exact_descriptors(memory: &GuestMemory, descriptors: &[Descriptor], data: &[u8]) -> usize {
++    let mut done = 0;
++    for d in descriptors {
++        if !d.writable {
++            continue;
++        }
++        let take = (d.len as usize).min(data.len() - done);
++        if take == 0 {
++            break;
++        }
++        if memory.write(d.addr, &data[done..done + take]).is_err() {
++            break;
++        }
++        done += take;
++        if done == data.len() {
++            break;
++        }
++    }
++    done
++}
++
++impl VirtioDevice for VirtioMem {
++    fn device_id(&self) -> u32 {
++        ID_MEM
++    }
++
++    fn features(&self) -> u64 {
++        F_VERSION_1 | F_INDIRECT_DESC | F_EVENT_IDX
++    }
++
++    fn queue_max_sizes(&self) -> &[u16] {
++        &MAX_QUEUES
++    }
++
++    fn read_config(&self, offset: u64, data: &mut [u8]) {
++        let mut cfg = [0u8; CONFIG_SIZE];
++        cfg[0..8].copy_from_slice(&BLOCK_SIZE.to_le_bytes());
++        // node_id (8..10) and padding (10..16) stay 0.
++        cfg[16..24].copy_from_slice(&self.shared.addr.to_le_bytes());
++        cfg[24..32].copy_from_slice(&self.shared.region_size.to_le_bytes());
++        cfg[32..40].copy_from_slice(&self.shared.usable_region_size.to_le_bytes());
++        cfg[40..48].copy_from_slice(
++            &self
++                .shared
++                .plugged_size
++                .load(Ordering::Acquire)
++                .to_le_bytes(),
++        );
++        cfg[48..56].copy_from_slice(
++            &self
++                .shared
++                .requested_size
++                .load(Ordering::Acquire)
++                .to_le_bytes(),
++        );
++        read_config_bytes(&cfg, offset, data);
++    }
++
++    fn activate(&mut self, mut activation: Activation) {
++        if activation.features & F_EVENT_IDX != 0 {
++            if let Some(queue) = activation.queues.get_mut(0) {
++                queue.set_event_idx(true);
++            }
++        }
++        if let Some(queue) = activation.queues.first() {
++            queue.set_notification(true);
++        }
++        *self.shared.interrupt.lock().unwrap() = Some(activation.interrupt.clone());
++        let plugged = self.shared.plugged_size.load(Ordering::Acquire);
++        let requested = self.shared.requested_size.load(Ordering::Acquire);
++        if requested != plugged {
++            activation.interrupt.signal_config();
++        }
++        self.active = Some(activation);
++    }
++
++    fn notify(&mut self, index: u16) {
++        if index != 0 {
++            return;
++        }
++        let Some(mut active) = self.active.take() else {
++            return;
++        };
++        let mut used = false;
++        if let Some(queue) = active.queues.get_mut(0) {
++            while let Ok(Some(head)) = queue.pop_into(&mut self.descriptors) {
++                let mut req = [0u8; REQ_SIZE];
++                let (resp_type, state) =
++                    if read_exact_descriptors(&active.memory, &self.descriptors, &mut req) {
++                        self.handle_request(&active.memory, &req)
++                    } else {
++                        (RESP_ERROR, 0)
++                    };
++                let mut resp = [0u8; RESP_SIZE];
++                resp[0..2].copy_from_slice(&resp_type.to_le_bytes());
++                resp[8..10].copy_from_slice(&state.to_le_bytes());
++                let written = write_exact_descriptors(&active.memory, &self.descriptors, &resp);
++                if queue.add_used(head, written as u32).is_err() {
++                    break;
++                }
++                used = true;
++            }
++            queue.set_notification(true);
++            if used && queue.needs_interrupt() {
++                active.interrupt.signal_used();
++            }
++        }
++        self.active = Some(active);
++    }
++
++    fn reset(&mut self) {
++        // Per VIRTIO 1.3 section 5.15.6.2, plugged state survives device reset
++        // so a re-probing driver can inspect it with REQ_STATE or clear it via
++        // REQ_UNPLUG_ALL.
++        self.active = None;
++        *self.shared.interrupt.lock().unwrap() = None;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::queue::{Queue, QueueConfig, testing as qtest};
++    use super::*;
++    use crate_core::irq::{InterruptController, IrqLine};
++    use crate_core::memory::{HeapRam, RamBlock};
++
++    type Reclaims = Arc<Mutex<Vec<(usize, usize)>>>;
++    type Setup = (
++        VirtioMem,
++        MemControl,
++        Arc<GuestMemory>,
++        qtest::Driver,
++        Reclaims,
++        Arc<Mutex<Vec<bool>>>,
++    );
++
++    struct RecordingRam {
++        inner: HeapRam,
++        reclaimed: Reclaims,
++    }
++
++    // SAFETY: delegates directly to `HeapRam`.
++    unsafe impl RamBlock for RecordingRam {
++        fn as_ptr(&self) -> *mut u8 {
++            self.inner.as_ptr()
++        }
++        fn len(&self) -> usize {
++            self.inner.len()
++        }
++        fn reclaim(&self, offset: usize, len: usize) {
++            self.reclaimed.lock().unwrap().push((offset, len));
++        }
++    }
++
++    struct SinkIrq(Arc<Mutex<Vec<bool>>>);
++    impl InterruptController for SinkIrq {
++        fn set_spi(&self, _spi: u32, level: bool) {
++            self.0.lock().unwrap().push(level);
++        }
++        fn set_ppi(&self, _cpu: usize, _ppi: u32, _level: bool) {}
++    }
++
++    const DYN_BASE: u64 = 0x8000_0000;
++    const DYN_SIZE: u64 = 8 * BLOCK_SIZE; // 16 MiB (8 blocks)
++
++    fn setup(initial_requested: u64) -> Setup {
++        let base_ram: Arc<dyn RamBlock> = Arc::new(HeapRam::new(2 << 20).unwrap());
++        let reclaimed = Arc::new(Mutex::new(Vec::new()));
++        let dyn_ram: Arc<dyn RamBlock> = Arc::new(RecordingRam {
++            inner: HeapRam::new(DYN_SIZE as usize).unwrap(),
++            reclaimed: reclaimed.clone(),
++        });
++        let memory = Arc::new(
++            GuestMemory::new(vec![(qtest::RAM_BASE, base_ram), (DYN_BASE, dyn_ram)]).unwrap(),
++        );
++        let (mut dev, control) = VirtioMem::new(DYN_BASE, DYN_SIZE, initial_requested);
++        let levels = Arc::new(Mutex::new(Vec::new()));
++        let irq = IrqLine::new(Arc::new(SinkIrq(levels.clone())), 16);
++        let interrupt = Interrupt::new(irq);
++        let qcfg = QueueConfig {
++            size: 16,
++            ready: true,
++            desc: qtest::RAM_BASE,
++            driver: qtest::RAM_BASE + 0x1000,
++            device: qtest::RAM_BASE + 0x2000,
++        };
++        let queue = Queue::new(memory.clone(), qcfg);
++        let features = dev.features();
++        dev.activate(Activation {
++            memory: memory.clone(),
++            queues: vec![queue],
++            interrupt,
++            features,
++        });
++        let driver = qtest::Driver::at(memory.clone(), qcfg);
++        (dev, control, memory, driver, reclaimed, levels)
++    }
++
++    fn send_req(
++        dev: &mut VirtioMem,
++        memory: &GuestMemory,
++        driver: &mut qtest::Driver,
++        req_type: u16,
++        addr: u64,
++        nb_blocks: u16,
++    ) -> (u16, u16) {
++        let req_addr = qtest::RAM_BASE + 0x4000;
++        let resp_addr = qtest::RAM_BASE + 0x4100;
++        let mut req = [0u8; REQ_SIZE];
++        req[0..2].copy_from_slice(&req_type.to_le_bytes());
++        req[8..16].copy_from_slice(&addr.to_le_bytes());
++        req[16..18].copy_from_slice(&nb_blocks.to_le_bytes());
++        memory.write(req_addr, &req).unwrap();
++        memory.write(resp_addr, &[0xaa; RESP_SIZE]).unwrap();
++        let head = driver.offer(&[
++            (req_addr, REQ_SIZE as u32, false),
++            (resp_addr, RESP_SIZE as u32, true),
++        ]);
++        dev.notify(0);
++        assert_eq!(driver.take_used(), Some((head, RESP_SIZE as u32)));
++        let mut resp = [0u8; RESP_SIZE];
++        memory.read(resp_addr, &mut resp).unwrap();
++        (
++            u16::from_le_bytes(resp[0..2].try_into().unwrap()),
++            u16::from_le_bytes(resp[8..10].try_into().unwrap()),
++        )
++    }
++
++    #[test]
++    fn config_space_layout_matches_spec() {
++        let (dev, ..) = setup(4 * BLOCK_SIZE);
++        let mut cfg = [0u8; CONFIG_SIZE];
++        dev.read_config(0, &mut cfg);
++        assert_eq!(
++            u64::from_le_bytes(cfg[0..8].try_into().unwrap()),
++            BLOCK_SIZE
++        );
++        assert_eq!(u16::from_le_bytes(cfg[8..10].try_into().unwrap()), 0);
++        assert_eq!(
++            u64::from_le_bytes(cfg[16..24].try_into().unwrap()),
++            DYN_BASE
++        );
++        assert_eq!(
++            u64::from_le_bytes(cfg[24..32].try_into().unwrap()),
++            DYN_SIZE
++        );
++        assert_eq!(
++            u64::from_le_bytes(cfg[32..40].try_into().unwrap()),
++            DYN_SIZE
++        );
++        assert_eq!(u64::from_le_bytes(cfg[40..48].try_into().unwrap()), 0);
++        assert_eq!(
++            u64::from_le_bytes(cfg[48..56].try_into().unwrap()),
++            4 * BLOCK_SIZE
++        );
++    }
++
++    #[test]
++    fn plug_state_unplug_and_reclaim() {
++        let (mut dev, control, memory, mut driver, reclaimed, levels) = setup(4 * BLOCK_SIZE);
++        assert_eq!(
++            send_req(&mut dev, &memory, &mut driver, REQ_STATE, DYN_BASE, 4),
++            (RESP_ACK, STATE_UNPLUGGED)
++        );
++        // Plug 2 blocks at offset 0.
++        assert_eq!(
++            send_req(&mut dev, &memory, &mut driver, REQ_PLUG, DYN_BASE, 2),
++            (RESP_ACK, 0)
++        );
++        assert_eq!(control.plugged_bytes(), 2 * BLOCK_SIZE);
++        assert_eq!(
++            send_req(&mut dev, &memory, &mut driver, REQ_STATE, DYN_BASE, 2),
++            (RESP_ACK, STATE_PLUGGED)
++        );
++        assert_eq!(
++            send_req(&mut dev, &memory, &mut driver, REQ_STATE, DYN_BASE, 4),
++            (RESP_ACK, STATE_MIXED)
++        );
++        // Exceeding requested_size returns NACK.
++        assert_eq!(
++            send_req(
++                &mut dev,
++                &memory,
++                &mut driver,
++                REQ_PLUG,
++                DYN_BASE + 2 * BLOCK_SIZE,
++                3
++            ),
++            (RESP_NACK, 0)
++        );
++        // Double plug / unplug of unplugged / unaligned / out of range return ERROR.
++        assert_eq!(
++            send_req(&mut dev, &memory, &mut driver, REQ_PLUG, DYN_BASE, 1),
++            (RESP_ERROR, 0)
++        );
++        assert_eq!(
++            send_req(
++                &mut dev,
++                &memory,
++                &mut driver,
++                REQ_UNPLUG,
++                DYN_BASE + 2 * BLOCK_SIZE,
++                1
++            ),
++            (RESP_ERROR, 0)
++        );
++        assert_eq!(
++            send_req(&mut dev, &memory, &mut driver, REQ_PLUG, DYN_BASE + 4096, 1),
++            (RESP_ERROR, 0)
++        );
++        assert_eq!(
++            send_req(
++                &mut dev,
++                &memory,
++                &mut driver,
++                REQ_PLUG,
++                DYN_BASE + DYN_SIZE,
++                1
++            ),
++            (RESP_ERROR, 0)
++        );
++        // Unplug 1 block triggers exact 2 MiB reclaim.
++        assert_eq!(
++            send_req(
++                &mut dev,
++                &memory,
++                &mut driver,
++                REQ_UNPLUG,
++                DYN_BASE + BLOCK_SIZE,
++                1
++            ),
++            (RESP_ACK, 0)
++        );
++        assert_eq!(control.plugged_bytes(), BLOCK_SIZE);
++        assert_eq!(
++            *reclaimed.lock().unwrap(),
++            vec![(BLOCK_SIZE as usize, BLOCK_SIZE as usize)]
++        );
++        // Host updates requested size -> config interrupt signalled, rounded down to 2 MiB.
++        assert!(levels.lock().unwrap().contains(&true));
++        dev.active.as_ref().unwrap().interrupt.acknowledge(0b11);
++        levels.lock().unwrap().clear();
++        assert_eq!(
++            control.set_requested_bytes(2 * BLOCK_SIZE + 4096),
++            2 * BLOCK_SIZE
++        );
++        assert_eq!(levels.lock().unwrap().as_slice(), &[true]);
++        // UNPLUG_ALL clears remaining blocks and reclaims the full region.
++        assert_eq!(
++            send_req(&mut dev, &memory, &mut driver, REQ_UNPLUG_ALL, 0, 0),
++            (RESP_ACK, 0)
++        );
++        assert_eq!(control.plugged_bytes(), 0);
++        assert_eq!(
++            *reclaimed.lock().unwrap(),
++            vec![
++                (BLOCK_SIZE as usize, BLOCK_SIZE as usize),
++                (0, DYN_SIZE as usize)
++            ]
++        );
++    }
++
++    #[test]
++    fn plugged_state_survives_reset() {
++        let (mut dev, control, memory, mut driver, ..) = setup(4 * BLOCK_SIZE);
++        assert_eq!(
++            send_req(&mut dev, &memory, &mut driver, REQ_PLUG, DYN_BASE, 2),
++            (RESP_ACK, 0)
++        );
++        dev.reset();
++        assert_eq!(control.plugged_bytes(), 2 * BLOCK_SIZE);
++        let qcfg = QueueConfig {
++            size: 16,
++            ready: true,
++            desc: qtest::RAM_BASE,
++            driver: qtest::RAM_BASE + 0x1000,
++            device: qtest::RAM_BASE + 0x2000,
++        };
++        let queue = Queue::new(memory.clone(), qcfg);
++        let irq = IrqLine::new(Arc::new(SinkIrq(Arc::new(Mutex::new(Vec::new())))), 16);
++        let features = dev.features();
++        dev.activate(Activation {
++            memory: memory.clone(),
++            queues: vec![queue],
++            interrupt: Interrupt::new(irq),
++            features,
++        });
++        let mut driver = qtest::Driver::at(memory.clone(), qcfg);
++        assert_eq!(
++            send_req(&mut dev, &memory, &mut driver, REQ_STATE, DYN_BASE, 2),
++            (RESP_ACK, STATE_PLUGGED)
++        );
++    }
++}
+diff --git a/crates/crate-devices/src/virtio/mod.rs b/crates/crate-devices/src/virtio/mod.rs
+index 498f33f..4b79e75 100644
+--- a/crates/crate-devices/src/virtio/mod.rs
++++ b/crates/crate-devices/src/virtio/mod.rs
+@@ -14,15 +14,18 @@
+ //! or on a backend's own thread for traffic that starts outside the guest
+ //! (network frames, console input).
+ 
++use std::sync::atomic::{AtomicU32, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+ use crate_core::irq::IrqLine;
+ use crate_core::memory::GuestMemory;
+ 
++pub mod balloon;
+ pub mod block;
+ pub mod console;
+ pub mod gpu;
+ pub mod input;
++pub mod mem;
+ pub mod mmio;
+ pub mod net;
+ pub mod queue;
+@@ -32,8 +35,11 @@ pub use queue::Queue;
+ pub const ID_NET: u32 = 1;
+ pub const ID_BLOCK: u32 = 2;
+ pub const ID_CONSOLE: u32 = 3;
++pub const ID_BALLOON: u32 = 5;
++pub const ID_MEM: u32 = 24;
+ 
+ pub const F_INDIRECT_DESC: u64 = 1 << 28;
++pub const F_EVENT_IDX: u64 = 1 << 29;
+ pub const F_VERSION_1: u64 = 1 << 32;
+ 
+ pub const STATUS_ACKNOWLEDGE: u32 = 1;
+@@ -49,6 +55,8 @@ const INT_CONFIG_CHANGE: u32 = 2;
+ /// drives: high while any status bit is set.
+ pub struct Interrupt {
+     status: Mutex<u32>,
++    status_atomic: AtomicU32,
++    config_generation: AtomicU32,
+     line: IrqLine,
+ }
+ 
+@@ -56,6 +64,8 @@ impl Interrupt {
+     pub fn new(line: IrqLine) -> Arc<Self> {
+         Arc::new(Interrupt {
+             status: Mutex::new(0),
++            status_atomic: AtomicU32::new(0),
++            config_generation: AtomicU32::new(0),
+             line,
+         })
+     }
+@@ -66,13 +76,19 @@ impl Interrupt {
+     }
+ 
+     pub fn signal_config(&self) {
++        self.config_generation.fetch_add(1, Ordering::Release);
+         self.raise(INT_CONFIG_CHANGE);
+     }
+ 
++    pub(crate) fn config_generation(&self) -> u32 {
++        self.config_generation.load(Ordering::Acquire)
++    }
++
+     fn raise(&self, bits: u32) {
+         let mut status = self.status.lock().unwrap();
+         if *status & bits != bits {
+             *status |= bits;
++            self.status_atomic.store(*status, Ordering::Release);
+             self.line.set(true);
+         }
+     }
+@@ -80,13 +96,14 @@ impl Interrupt {
+     fn acknowledge(&self, bits: u32) {
+         let mut status = self.status.lock().unwrap();
+         *status &= !bits;
++        self.status_atomic.store(*status, Ordering::Release);
+         if *status == 0 {
+             self.line.set(false);
+         }
+     }
+ 
+     fn status(&self) -> u32 {
+-        *self.status.lock().unwrap()
++        self.status_atomic.load(Ordering::Acquire)
+     }
+ }
+ 
+diff --git a/crates/crate-host/src/ram.rs b/crates/crate-host/src/ram.rs
+index 1fc284b..881a38d 100644
+--- a/crates/crate-host/src/ram.rs
++++ b/crates/crate-host/src/ram.rs
+@@ -11,6 +11,30 @@ use crate_core::{Error, Result};
+ pub struct AnonymousRam {
+     ptr: *mut u8,
+     len: usize,
++    page_size: usize,
++}
++
++/// The host OS page size, floored at 4 KiB.
++pub fn host_page_size() -> usize {
++    // SAFETY: sysconf has no preconditions.
++    unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize
++}
++
++/// Hints the system allocator to return freed pages to the OS.
++pub fn release_allocator_memory() {
++    #[cfg(target_vendor = "apple")]
++    {
++        unsafe extern "C" {
++            fn malloc_zone_pressure_relief(
++                zone: *mut libc::c_void,
++                goal: libc::size_t,
++            ) -> libc::size_t;
++        }
++        // SAFETY: passing NULL relieves pressure across all malloc zones.
++        unsafe {
++            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
++        }
++    }
+ }
+ 
+ // SAFETY: the mapping belongs to this value and is only reached through raw
+@@ -22,9 +46,10 @@ unsafe impl Sync for AnonymousRam {}
+ impl AnonymousRam {
+     /// `len` is rounded up to the host's page size.
+     pub fn new(len: usize) -> Result<Self> {
+-        // SAFETY: sysconf has no preconditions.
+-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+-        let len = len.div_ceil(page) * page;
++        let page = host_page_size();
++        let len = len
++            .checked_next_multiple_of(page)
++            .ok_or_else(|| Error::NoMemory("guest RAM size overflow".into()))?;
+         // SAFETY: a fresh anonymous mapping aliases nothing.
+         let ptr = unsafe {
+             libc::mmap(
+@@ -46,6 +71,7 @@ impl AnonymousRam {
+         Ok(AnonymousRam {
+             ptr: ptr.cast(),
+             len,
++            page_size: page,
+         })
+     }
+ }
+@@ -65,4 +91,56 @@ unsafe impl RamBlock for AnonymousRam {
+     fn len(&self) -> usize {
+         self.len
+     }
++    fn reclaim(&self, offset: usize, len: usize) {
++        let end = offset.saturating_add(len).min(self.len);
++        // Align inward so partial leading/trailing host pages are never discarded.
++        let Some(start) = offset.checked_next_multiple_of(self.page_size) else {
++            return;
++        };
++        let end = end / self.page_size * self.page_size;
++        if end <= start {
++            return;
++        }
++        #[cfg(target_vendor = "apple")]
++        let advice = libc::MADV_FREE_REUSABLE;
++        #[cfg(not(target_vendor = "apple"))]
++        let advice = libc::MADV_DONTNEED;
++        // SAFETY: `[start, end)` is page-aligned and lies strictly within this mapping.
++        unsafe {
++            let _ = libc::madvise(self.ptr.add(start).cast(), end - start, advice);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn reclaim_aligns_inward_and_keeps_mapping_usable() {
++        let page = host_page_size();
++        let ram = AnonymousRam::new(page * 3).unwrap();
++        // SAFETY: writing within our newly mapped 3-page region.
++        unsafe {
++            std::ptr::write(ram.as_ptr(), 0xa5);
++            std::ptr::write(ram.as_ptr().add(page), 0x5a);
++            std::ptr::write(ram.as_ptr().add(page * 2), 0x3c);
++        }
++        // Pass an unaligned range covering part of page 0, all of page 1, and part of page 2.
++        let unaligned_start = page / 2;
++        let unaligned_end = page * 2 + page / 2;
++        ram.reclaim(unaligned_start, unaligned_end - unaligned_start);
++        // SAFETY: reading guard bytes and rewriting the middle page.
++        unsafe {
++            assert_eq!(std::ptr::read(ram.as_ptr()), 0xa5, "leading partial page");
++            assert_eq!(
++                std::ptr::read(ram.as_ptr().add(page * 2)),
++                0x3c,
++                "trailing partial page"
++            );
++            std::ptr::write(ram.as_ptr().add(page), 0x7e);
++            assert_eq!(std::ptr::read(ram.as_ptr().add(page)), 0x7e);
++        }
++        release_allocator_memory();
++    }
+ }
+diff --git a/docs/PROVENANCE.md b/docs/PROVENANCE.md
+index b85c6b3..a9160ce 100644
+--- a/docs/PROVENANCE.md
++++ b/docs/PROVENANCE.md
+@@ -13,7 +13,11 @@ not consulted while working on crate.
+ - Arm Power State Coordination Interface (DEN 0022).
+ - Arm PrimeCell UART (PL011) Technical Reference Manual (DDI 0183).
+ - Arm PrimeCell Real Time Clock (PL031) Technical Reference Manual.
+-- OASIS Virtual I/O Device (VIRTIO) specification.
++- OASIS Virtual I/O Device (VIRTIO) specification, including section 5.5
++  (balloon). Linux guest queue numbering follows the present queues in
++  `drivers/virtio/virtio_mmio.c` and `drivers/virtio/virtio_balloon.c`.
++- Darwin SDK headers `sys/mman.h`, `sys/fcntl.h` and `malloc/malloc.h` for
++  memory advice, file cache control, sparse files and allocator pressure relief.
+ - PCI Express Base Specification (configuration space, ECAM).
+ - Devicetree Specification (devicetree.org).
+ - Linux's own documentation: `Documentation/arch/arm64/booting.rst` and the

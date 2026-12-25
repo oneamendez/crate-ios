@@ -84,7 +84,8 @@ struct DisplayView: UIViewRepresentable {
         /// Hides iPadOS's pointer over the picture.
         private lazy var pointerInteraction = UIPointerInteraction(delegate: self)
         /// The VM's screen, placed at screenRect.
-        private let picture = CALayer()
+        private let presenter = ScreenLayer()
+        private var picture: CALayer { presenter.layer }
         /// How much of the view's bottom the on-screen keyboard covers.
         private var keyboardOverlap: CGFloat = 0
         /// First responder while the on-screen keyboard is down, for a
@@ -140,6 +141,7 @@ struct DisplayView: UIViewRepresentable {
             self.bridge = bridge
             super.init(frame: .zero)
             backgroundColor = .black
+            presenter.failed = { [weak bridge] in bridge?.presentationFailed() }
             picture.magnificationFilter = .linear
             layer.addSublayer(picture)
             surface.isHidden = true
@@ -207,15 +209,15 @@ struct DisplayView: UIViewRepresentable {
         func clear() {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            picture.contents = nil
+            presenter.show(nil)
             CATransaction.commit()
         }
 
-        func show(_ image: CGImage) {
-            let size = CGSize(width: image.width, height: image.height)
+        func show(_ image: DisplayPicture) {
+            let size = image.size
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            picture.contents = image
+            presenter.show(image)
             if size != imageSize {
                 imageSize = size
                 placePicture()
@@ -228,6 +230,7 @@ struct DisplayView: UIViewRepresentable {
         private func placePicture() {
             picture.frame = screenRect
             picture.isHidden = isTrackpad
+            presenter.layout()
             surface.isHidden = !isTrackpad
             surface.frame = surfaceRect
             pointerInteraction.invalidate()

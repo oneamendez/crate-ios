@@ -1,0 +1,111 @@
+diff --git a/crates/crate-core/src/run.rs b/crates/crate-core/src/run.rs
+index a31e275..cb77ae8 100644
+--- a/crates/crate-core/src/run.rs
++++ b/crates/crate-core/src/run.rs
+@@ -4,7 +4,7 @@
+ 
+ //! Whether the machine is still running, and why it stopped.
+ 
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+ use std::sync::{Condvar, Mutex};
+ use std::time::Duration;
+ 
+@@ -23,7 +23,28 @@ pub enum StopReason {
+ 
+ type Hook = Box<dyn Fn() + Send + Sync>;
+ 
++/// Host scheduling hint. Zero in RunControl preserves the host's startup policy.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(u8)]
++pub enum WorkerQos {
++    Utility = 1,
++    Default = 2,
++    Initiated = 3,
++}
++
++impl WorkerQos {
++    pub fn from_code(code: u32) -> Option<Self> {
++        match code {
++            1 => Some(Self::Utility),
++            2 => Some(Self::Default),
++            3 => Some(Self::Initiated),
++            _ => None,
++        }
++    }
++}
++
+ pub struct RunControl {
++    qos: AtomicU8,
+     stopped: AtomicBool,
+     reason: Mutex<Option<StopReason>>,
+     cond: Condvar,
+@@ -40,6 +61,7 @@ impl RunControl {
+     pub fn new() -> Self {
+         RunControl {
+             stopped: AtomicBool::new(false),
++            qos: AtomicU8::new(0),
+             reason: Mutex::new(None),
+             cond: Condvar::new(),
+             hooks: Mutex::new(Vec::new()),
+@@ -62,6 +84,14 @@ impl RunControl {
+         }
+     }
+ 
++    pub fn set_qos(&self, qos: WorkerQos) {
++        self.qos.store(qos as u8, Ordering::Relaxed);
++    }
++
++    pub fn qos(&self) -> Option<WorkerQos> {
++        WorkerQos::from_code(self.qos.load(Ordering::Relaxed).into())
++    }
++
+     pub fn is_stopped(&self) -> bool {
+         self.stopped.load(Ordering::Acquire)
+     }
+@@ -95,3 +125,16 @@ impl RunControl {
+         }
+     }
+ }
++
++#[test]
++fn scheduling_hints_are_per_machine() {
++    let first = RunControl::new();
++    let other = RunControl::new();
++    for value in [WorkerQos::Default, WorkerQos::Initiated, WorkerQos::Utility] {
++        first.set_qos(value);
++        assert_eq!(first.qos(), Some(value));
++        assert_eq!(other.qos(), None);
++    }
++    assert!(WorkerQos::from_code(0).is_none());
++    assert!(WorkerQos::from_code(257).is_none());
++}
+diff --git a/crates/crate-host/src/lib.rs b/crates/crate-host/src/lib.rs
+index 93f717c..4ea1045 100644
+--- a/crates/crate-host/src/lib.rs
++++ b/crates/crate-host/src/lib.rs
+@@ -13,3 +13,24 @@ pub mod ram;
+ #[cfg(feature = "slirp")]
+ pub mod slirp;
+ pub mod virgl;
++
++/// Called by the worker itself. QoS is a scheduler hint, never CPU affinity.
++pub fn apply_worker_qos(qos: crate_core::run::WorkerQos) {
++    #[cfg(target_vendor = "apple")]
++    {
++        use crate_core::run::WorkerQos;
++        use libc::qos_class_t::*;
++        let class = match qos {
++            WorkerQos::Utility => QOS_CLASS_UTILITY,
++            WorkerQos::Default => QOS_CLASS_DEFAULT,
++            WorkerQos::Initiated => QOS_CLASS_USER_INITIATED,
++        };
++        // SAFETY: changes only this dedicated worker thread.
++        let rc = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
++        if rc != 0 {
++            crate_core::warn!("worker QoS {qos:?} request failed: {rc}");
++        }
++    }
++    #[cfg(not(target_vendor = "apple"))]
++    let _ = qos;
++}

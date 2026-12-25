@@ -73,6 +73,7 @@ final class ExternalDisplay {
         // Shown, not made key: the keys stay with the iPhone's window.
         window.isHidden = false
         self.window = window
+        screen.presenter.failed = { [weak bridge] in bridge?.presentationFailed() }
         bridge.connect(.external) { [weak screen] image in screen?.show(image) }
         bridge.fitExternal(Self.pixels(of: scene.screen))
     }
@@ -111,7 +112,8 @@ final class ExternalDisplaySceneDelegate: UIResponder, UIWindowSceneDelegate {
 /// with its shape kept. Before there's one, or once the VM has stopped, the
 /// app's name, small.
 final class ExternalScreenController: UIViewController {
-    private let picture = CALayer()
+    let presenter = ScreenLayer()
+    private var picture: CALayer { presenter.layer }
     private let name = UILabel()
 
     override func loadView() {
@@ -138,13 +140,14 @@ final class ExternalScreenController: UIViewController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         picture.frame = view.bounds
+        presenter.layout()
         CATransaction.commit()
     }
 
-    func show(_ image: CGImage?) {
+    func show(_ image: DisplayPicture?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        picture.contents = image
+        presenter.show(image)
         CATransaction.commit()
         name.isHidden = image != nil
     }

@@ -4,3 +4,4 @@
 
 #include "CodeRegion.h"
 #import "HelperLauncher.h"
+#import "../Engine/SharedScanout.h"

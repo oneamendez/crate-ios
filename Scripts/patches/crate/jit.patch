@@ -1,0 +1,3407 @@
+diff --git a/crates/crate-devices/src/gicv3.rs b/crates/crate-devices/src/gicv3.rs
+index 849fff4..710c149 100644
+--- a/crates/crate-devices/src/gicv3.rs
++++ b/crates/crate-devices/src/gicv3.rs
+@@ -23,6 +23,7 @@
+ //!   pending latch is set; an edge-triggered one only by its latch, which a
+ //!   rising edge sets.
+ 
++use std::sync::atomic::{AtomicU8, Ordering};
+ use std::sync::{Arc, Mutex, RwLock};
+ 
+ use crate_core::bus::MmioDevice;
+@@ -120,9 +121,56 @@ enum Group {
+     G1,
+ }
+ 
++/// Cache-line padded per-CPU pending summary (bit 0: group 0/FIQ, bit 1: group 1/IRQ).
++#[repr(align(128))]
++struct SummarySlot(AtomicU8);
++
++/// Stack-allocated bitmask covering up to 128 CPUs without heap allocation.
++#[derive(Clone, Copy, Default)]
++struct CpuMask([u64; 2]);
++
++impl CpuMask {
++    fn all(cpus: usize) -> Self {
++        let mut m = CpuMask::default();
++        for c in 0..cpus.min(128) {
++            m.insert(c);
++        }
++        m
++    }
++
++    fn one(cpu: usize) -> Self {
++        let mut m = CpuMask::default();
++        m.insert(cpu);
++        m
++    }
++
++    fn insert(&mut self, cpu: usize) {
++        if cpu < 128 {
++            self.0[cpu / 64] |= 1u64 << (cpu % 64);
++        }
++    }
++
++    fn is_empty(self) -> bool {
++        self.0[0] == 0 && self.0[1] == 0
++    }
++
++    fn for_each(self, mut f: impl FnMut(usize)) {
++        for (word_idx, &mut_word) in self.0.iter().enumerate() {
++            let mut bits = mut_word;
++            while bits != 0 {
++                let bit = bits.trailing_zeros() as usize;
++                bits &= bits - 1;
++                f(word_idx * 64 + bit);
++            }
++        }
++    }
++}
++
+ struct Cpu {
+     mpidr: u64,
+     private: [Irq; PRIVATE],
++    /// Bit `i` is set iff `private[i]` is enabled, pending, and not active for that group.
++    private_cand: [u32; 2],
+     /// GICR_WAKER.ProcessorSleep.
+     asleep: bool,
+     pmr: u8,
+@@ -146,6 +194,7 @@ impl Cpu {
+         Cpu {
+             mpidr,
+             private,
++            private_cand: [0; 2],
+             asleep: true,
+             pmr: 0,
+             bpr0: BPR0_MIN,
+@@ -178,6 +227,8 @@ impl Cpu {
+ struct State {
+     ctlr: u32,
+     spis: Vec<Irq>,
++    /// Bit `spi` is set iff `spis[spi]` is enabled, pending, and not active for that group.
++    spi_cand: [Vec<u64>; 2],
+     routes: Vec<u64>,
+     cpus: Vec<Cpu>,
+ }
+@@ -199,6 +250,50 @@ impl State {
+         }
+     }
+ 
++    fn sync_private(&mut self, cpu: usize, intid: usize) {
++        if let Some(c) = self.cpus.get_mut(cpu) {
++            if intid < PRIVATE {
++                let irq = c.private[intid];
++                let bit = 1u32 << intid;
++                c.private_cand[0] &= !bit;
++                c.private_cand[1] &= !bit;
++                if irq.enabled && irq.pending() && !irq.active {
++                    c.private_cand[irq.group1 as usize] |= bit;
++                }
++            }
++        }
++    }
++
++    fn sync_spi(&mut self, spi: usize) {
++        if let Some(&irq) = self.spis.get(spi) {
++            let word = spi / 64;
++            let bit = 1u64 << (spi % 64);
++            self.spi_cand[0][word] &= !bit;
++            self.spi_cand[1][word] &= !bit;
++            if irq.enabled && irq.pending() && !irq.active {
++                self.spi_cand[irq.group1 as usize][word] |= bit;
++            }
++        }
++    }
++
++    fn sync_irq(&mut self, cpu: usize, intid: usize) {
++        if intid < PRIVATE {
++            self.sync_private(cpu, intid);
++        } else {
++            self.sync_spi(intid - PRIVATE);
++        }
++    }
++
++    fn routed_mask(&self, spi: usize) -> CpuMask {
++        let mut mask = CpuMask::default();
++        for c in 0..self.cpus.len() {
++            if self.routed_to(spi, c) {
++                mask.insert(c);
++            }
++        }
++        mask
++    }
++
+     fn routed_to(&self, spi: usize, cpu: usize) -> bool {
+         let route = self.routes[spi];
+         if route & IROUTER_IRM != 0 {
+@@ -223,21 +318,29 @@ impl State {
+         if !self.group_enabled(cpu, group) {
+             return None;
+         }
+-        let wanted = group == Group::G1;
+-        let candidate =
+-            |irq: &Irq| irq.enabled && irq.pending() && !irq.active && irq.group1 == wanted;
++        let g = group as usize;
+         let mut best: Option<(usize, u8)> = None;
+-        let mut consider = |intid: usize, irq: &Irq| {
+-            if candidate(irq) && best.is_none_or(|(_, p)| irq.priority < p) {
+-                best = Some((intid, irq.priority));
++        let mut pbits = self.cpus[cpu].private_cand[g];
++        while pbits != 0 {
++            let intid = pbits.trailing_zeros() as usize;
++            pbits &= pbits - 1;
++            let prio = self.cpus[cpu].private[intid].priority;
++            if best.is_none_or(|(_, p)| prio < p) {
++                best = Some((intid, prio));
+             }
+-        };
+-        for (intid, irq) in self.cpus[cpu].private.iter().enumerate() {
+-            consider(intid, irq);
+         }
+-        for (spi, irq) in self.spis.iter().enumerate() {
+-            if candidate(irq) && self.routed_to(spi, cpu) {
+-                consider(PRIVATE + spi, irq);
++        for (word_idx, &word) in self.spi_cand[g].iter().enumerate() {
++            let mut sbits = word;
++            while sbits != 0 {
++                let bit = sbits.trailing_zeros() as usize;
++                sbits &= sbits - 1;
++                let spi = word_idx * 64 + bit;
++                if self.routed_to(spi, cpu) {
++                    let prio = self.spis[spi].priority;
++                    if best.is_none_or(|(_, p)| prio < p) {
++                        best = Some((PRIVATE + spi, prio));
++                    }
++                }
+             }
+         }
+         best
+@@ -255,26 +358,31 @@ impl State {
+         }
+     }
+ 
++    fn summary_bits(&self, cpu: usize) -> u8 {
++        (self.signalled(cpu, Group::G0) as u8) | ((self.signalled(cpu, Group::G1) as u8) << 1)
++    }
++
+     fn acknowledge(&mut self, cpu: usize, group: Group) -> u64 {
+-        if !self.signalled(cpu, group) {
+-            return SPURIOUS;
+-        }
+         let Some((intid, priority)) = self.highest_pending(cpu, group) else {
+             return SPURIOUS;
+         };
+-        let irq = self
+-            .irq_mut(cpu, intid)
+-            .expect("a pending interrupt exists");
+-        irq.active = true;
+-        irq.latch = false;
++        let c = &self.cpus[cpu];
++        if !(priority < c.pmr && (priority as u16) < c.running_priority()) {
++            return SPURIOUS;
++        }
++        if let Some(irq) = self.irq_mut(cpu, intid) {
++            irq.active = true;
++            irq.latch = false;
++        }
++        self.sync_irq(cpu, intid);
+         self.cpus[cpu].ap[group as usize] |= 1 << (priority >> 3);
+         intid as u64
+     }
+ 
+-    fn end_of_interrupt(&mut self, cpu: usize, group: Group, value: u64) {
++    fn end_of_interrupt(&mut self, cpu: usize, group: Group, value: u64) -> Option<usize> {
+         let intid = (value & 0xff_ffff) as usize;
+         if (1020..1024).contains(&intid) {
+-            return;
++            return None;
+         }
+         let ap = &mut self.cpus[cpu].ap[group as usize];
+         if *ap != 0 {
+@@ -282,52 +390,51 @@ impl State {
+         }
+         if !self.cpus[cpu].eoi_mode {
+             self.deactivate(cpu, intid);
++            return Some(intid);
+         }
++        None
+     }
+ 
+     fn deactivate(&mut self, cpu: usize, intid: usize) {
+         if let Some(irq) = self.irq_mut(cpu, intid) {
+             irq.active = false;
+         }
++        self.sync_irq(cpu, intid);
+     }
+ 
+     /// Pends an SGI on the CPUs ICC_SGI*R names. Returns the CPUs it reached.
+-    fn generate_sgi(&mut self, cpu: usize, value: u64, group: Group) -> Vec<usize> {
++    fn generate_sgi(&mut self, cpu: usize, value: u64, group: Group) -> CpuMask {
+         let intid = ((value >> 24) & 0xf) as usize;
+-        let targets: Vec<usize> = if value & (1 << 40) != 0 {
+-            (0..self.cpus.len()).filter(|&c| c != cpu).collect()
+-        } else {
+-            let aff3 = (value >> 48) & 0xff;
+-            let aff2 = (value >> 32) & 0xff;
+-            let aff1 = (value >> 16) & 0xff;
+-            let range = (value >> 44) & 0xf;
+-            let list = value & 0xffff;
+-            (0..self.cpus.len())
+-                .filter(|&c| {
+-                    let a = self.cpus[c].affinity();
+-                    let aff0 = a & 0xff;
+-                    a >> 8 == (aff3 << 16) | (aff2 << 8) | aff1
+-                        && aff0 >> 4 == range
+-                        && list & (1 << (aff0 & 0xf)) != 0
+-                })
+-                .collect()
+-        };
+         let wanted = group == Group::G1;
+-        targets
+-            .into_iter()
+-            .filter(|&c| {
+-                let sgi = &mut self.cpus[c].private[intid];
+-                if sgi.group1 == wanted {
+-                    sgi.latch = true;
+-                }
+-                sgi.group1 == wanted
+-            })
+-            .collect()
++        let mut reached = CpuMask::default();
++        let all_others = value & (1 << 40) != 0;
++        let aff3 = (value >> 48) & 0xff;
++        let aff2 = (value >> 32) & 0xff;
++        let aff1 = (value >> 16) & 0xff;
++        let range = (value >> 44) & 0xf;
++        let list = value & 0xffff;
++        let cluster = (aff3 << 16) | (aff2 << 8) | aff1;
++        for c in 0..self.cpus.len() {
++            let matches = if all_others {
++                c != cpu
++            } else {
++                let a = self.cpus[c].affinity();
++                let aff0 = a & 0xff;
++                a >> 8 == cluster && aff0 >> 4 == range && list & (1 << (aff0 & 0xf)) != 0
++            };
++            if matches && self.cpus[c].private[intid].group1 == wanted {
++                self.cpus[c].private[intid].latch = true;
++                self.sync_private(c, intid);
++                reached.insert(c);
++            }
++        }
++        reached
+     }
+ }
+ 
+ pub struct GicV3 {
+     state: Mutex<State>,
++    summary: Vec<SummarySlot>,
+     waker: RwLock<Option<Arc<dyn CpuWaker>>>,
+ }
+ 
+@@ -335,17 +442,50 @@ impl GicV3 {
+     /// `spis` is rounded up to a multiple of 32, from 32 to 960.
+     pub fn new(mpidrs: &[u64], spis: usize) -> Arc<Self> {
+         let spis = (spis.div_ceil(32) * 32).clamp(32, 960);
++        let words = spis.div_ceil(64);
++        let summary = (0..mpidrs.len())
++            .map(|_| SummarySlot(AtomicU8::new(0)))
++            .collect();
+         Arc::new(GicV3 {
+             state: Mutex::new(State {
+                 ctlr: 0,
+                 spis: vec![Irq::default(); spis],
++                spi_cand: [vec![0u64; words], vec![0u64; words]],
+                 routes: vec![0; spis],
+                 cpus: mpidrs.iter().map(|&m| Cpu::new(m)).collect(),
+             }),
++            summary,
+             waker: RwLock::new(None),
+         })
+     }
+ 
++    fn store_summary(&self, state: &State, cpu: usize) -> u8 {
++        let bits = state.summary_bits(cpu);
++        if let Some(slot) = self.summary.get(cpu) {
++            slot.0.store(bits, Ordering::Release);
++        }
++        bits
++    }
++
++    fn refresh_and_collect(&self, state: &State, mask: CpuMask) -> CpuMask {
++        let mut wake = CpuMask::default();
++        mask.for_each(|c| {
++            if c < state.cpus.len() && self.store_summary(state, c) != 0 {
++                wake.insert(c);
++            }
++        });
++        wake
++    }
++
++    fn wake_cpus(&self, wake: CpuMask) {
++        if wake.is_empty() {
++            return;
++        }
++        if let Some(waker) = &*self.waker.read().unwrap() {
++            wake.for_each(|cpu| waker.wake(cpu));
++        }
++    }
++
+     pub fn distributor(self: &Arc<Self>) -> Arc<dyn MmioDevice> {
+         Arc::new(Distributor(self.clone()))
+     }
+@@ -359,35 +499,18 @@ impl GicV3 {
+         self.state.lock().unwrap().spis.len()
+     }
+ 
+-    /// Runs `f` on the state, then wakes every CPU whose IRQ or FIQ signal is
+-    /// asserted afterwards among `cpus` (all CPUs if `None`). Waking a CPU
+-    /// that has nothing new costs it one look at its interrupts.
+-    fn update<R>(&self, cpus: Option<&[usize]>, f: impl FnOnce(&mut State) -> R) -> R {
++    /// Runs `f` on the state, updates pending summaries, and wakes every CPU
++    /// whose IRQ or FIQ signal is asserted afterwards among `cpus` (all CPUs
++    /// if `None`).
++    fn update<R>(&self, cpus: Option<CpuMask>, f: impl FnOnce(&mut State) -> R) -> R {
+         let (result, wake) = {
+             let mut state = self.state.lock().unwrap();
+             let result = f(&mut state);
+-            let all: Vec<usize>;
+-            let cpus = match cpus {
+-                Some(c) => c,
+-                None => {
+-                    all = (0..state.cpus.len()).collect();
+-                    &all
+-                }
+-            };
+-            let wake: Vec<usize> = cpus
+-                .iter()
+-                .copied()
+-                .filter(|&c| state.signalled(c, Group::G1) || state.signalled(c, Group::G0))
+-                .collect();
++            let target = cpus.unwrap_or_else(|| CpuMask::all(state.cpus.len()));
++            let wake = self.refresh_and_collect(&state, target);
+             (result, wake)
+         };
+-        if !wake.is_empty() {
+-            if let Some(waker) = &*self.waker.read().unwrap() {
+-                for cpu in wake {
+-                    waker.wake(cpu);
+-                }
+-            }
+-        }
++        self.wake_cpus(wake);
+         result
+     }
+ 
+@@ -424,11 +547,11 @@ impl GicV3 {
+             0x0040 | 0x0048 => {
+                 // SETSPI_NSR and CLRSPI_NSR.
+                 let intid = (value & 0x3ff) as usize;
+-                if let Some(irq) = intid
+-                    .checked_sub(PRIVATE)
+-                    .and_then(|s| state.spis.get_mut(s))
+-                {
+-                    irq.latch = offset == 0x0040;
++                if let Some(s) = intid.checked_sub(PRIVATE) {
++                    if let Some(irq) = state.spis.get_mut(s) {
++                        irq.latch = offset == 0x0040;
++                        state.sync_spi(s);
++                    }
+                 }
+             }
+             0x0080..0x0d00 => write_banked(state, 0, offset, size, value, true),
+@@ -472,7 +595,7 @@ impl GicV3 {
+     fn redist_write(&self, offset: u64, size: u8, value: u64) {
+         let cpu = (offset / REDISTRIBUTOR_SIZE) as usize;
+         let offset = offset % REDISTRIBUTOR_SIZE;
+-        self.update(Some(&[cpu]), |state| {
++        self.update(Some(CpuMask::one(cpu)), |state| {
+             if cpu >= state.cpus.len() {
+                 return;
+             }
+@@ -557,8 +680,9 @@ fn write_banked(
+         0x0400..0x0800 => {
+             let first = (offset - 0x400) as usize;
+             for i in 0..size as usize {
+-                if in_range(first + i) {
+-                    if let Some(irq) = state.irq_mut(cpu, first + i) {
++                let intid = first + i;
++                if in_range(intid) {
++                    if let Some(irq) = state.irq_mut(cpu, intid) {
+                         irq.priority = (value >> (8 * i)) as u8 & PRIORITY_MASK;
+                     }
+                 }
+@@ -573,6 +697,7 @@ fn write_banked(
+                     if let Some(irq) = state.irq_mut(cpu, intid) {
+                         irq.edge = value & (1 << (2 * i + 1)) != 0;
+                     }
++                    state.sync_irq(cpu, intid);
+                 }
+             }
+         }
+@@ -601,6 +726,7 @@ fn write_banked(
+                     0x0380 => irq.active = false,
+                     _ => {}
+                 }
++                state.sync_irq(cpu, intid);
+             }
+         }
+     }
+@@ -637,7 +763,7 @@ impl MmioDevice for Redistributors {
+ 
+ impl InterruptController for GicV3 {
+     fn set_spi(&self, spi: u32, level: bool) {
+-        let targets: Vec<usize> = {
++        let wake = {
+             let mut state = self.state.lock().unwrap();
+             let spi = spi as usize;
+             let Some(irq) = state.spis.get_mut(spi) else {
+@@ -647,36 +773,52 @@ impl InterruptController for GicV3 {
+                 return;
+             }
+             irq.set_level(level);
+-            if !level {
+-                return;
+-            }
+-            (0..state.cpus.len())
+-                .filter(|&c| state.routed_to(spi, c))
+-                .collect()
++            state.sync_spi(spi);
++            let targets = state.routed_mask(spi);
++            let wake = self.refresh_and_collect(&state, targets);
++            if level { wake } else { CpuMask::default() }
+         };
+-        self.update(Some(&targets), |_| ());
++        self.wake_cpus(wake);
+     }
+ 
+     fn set_ppi(&self, cpu: usize, ppi: u32, level: bool) {
+-        self.update(Some(&[cpu]), |state| {
+-            if let Some(irq) = state
++        let intid = 16 + ppi as usize;
++        let wake = {
++            let mut state = self.state.lock().unwrap();
++            let Some(irq) = state
+                 .cpus
+                 .get_mut(cpu)
+-                .and_then(|c| c.private.get_mut(16 + ppi as usize))
+-            {
+-                irq.set_level(level);
++                .and_then(|c| c.private.get_mut(intid))
++            else {
++                return;
++            };
++            if irq.level == level {
++                return;
+             }
+-        });
++            irq.set_level(level);
++            state.sync_private(cpu, intid);
++            let bits = self.store_summary(&state, cpu);
++            if level && bits != 0 {
++                CpuMask::one(cpu)
++            } else {
++                CpuMask::default()
++            }
++        };
++        self.wake_cpus(wake);
+     }
+ }
+ 
+ impl CpuInterrupts for GicV3 {
+     fn irq_pending(&self, cpu: usize) -> bool {
+-        self.state.lock().unwrap().signalled(cpu, Group::G1)
++        self.summary
++            .get(cpu)
++            .is_some_and(|s| s.0.load(Ordering::Acquire) & 2 != 0)
+     }
+ 
+     fn fiq_pending(&self, cpu: usize) -> bool {
+-        self.state.lock().unwrap().signalled(cpu, Group::G0)
++        self.summary
++            .get(cpu)
++            .is_some_and(|s| s.0.load(Ordering::Acquire) & 1 != 0)
+     }
+ 
+     fn read_sysreg(&self, cpu: usize, reg: SysReg) -> Option<u64> {
+@@ -685,8 +827,16 @@ impl CpuInterrupts for GicV3 {
+             return None;
+         }
+         match reg {
+-            ICC_IAR1_EL1 => return Some(state.acknowledge(cpu, Group::G1)),
+-            ICC_IAR0_EL1 => return Some(state.acknowledge(cpu, Group::G0)),
++            ICC_IAR1_EL1 => {
++                let intid = state.acknowledge(cpu, Group::G1);
++                self.store_summary(&state, cpu);
++                return Some(intid);
++            }
++            ICC_IAR0_EL1 => {
++                let intid = state.acknowledge(cpu, Group::G0);
++                self.store_summary(&state, cpu);
++                return Some(intid);
++            }
+             _ => {}
+         }
+         let c = &state.cpus[cpu];
+@@ -722,21 +872,54 @@ impl CpuInterrupts for GicV3 {
+         if cpu >= state.cpus.len() {
+             return false;
+         }
+-        let sgi_targets = match reg {
++        let wake = match reg {
+             ICC_EOIR1_EL1 => {
+-                state.end_of_interrupt(cpu, Group::G1, value);
++                if let Some(intid) = state.end_of_interrupt(cpu, Group::G1, value) {
++                    if let Some(spi) = intid.checked_sub(PRIVATE) {
++                        let mut mask = state.routed_mask(spi);
++                        mask.insert(cpu);
++                        self.refresh_and_collect(&state, mask);
++                    } else {
++                        self.store_summary(&state, cpu);
++                    }
++                } else {
++                    self.store_summary(&state, cpu);
++                }
+                 return true;
+             }
+             ICC_EOIR0_EL1 => {
+-                state.end_of_interrupt(cpu, Group::G0, value);
++                if let Some(intid) = state.end_of_interrupt(cpu, Group::G0, value) {
++                    if let Some(spi) = intid.checked_sub(PRIVATE) {
++                        let mut mask = state.routed_mask(spi);
++                        mask.insert(cpu);
++                        self.refresh_and_collect(&state, mask);
++                    } else {
++                        self.store_summary(&state, cpu);
++                    }
++                } else {
++                    self.store_summary(&state, cpu);
++                }
+                 return true;
+             }
+             ICC_DIR_EL1 => {
+-                state.deactivate(cpu, (value & 0xff_ffff) as usize);
++                let intid = (value & 0xff_ffff) as usize;
++                state.deactivate(cpu, intid);
++                if let Some(spi) = intid.checked_sub(PRIVATE) {
++                    let mask = state.routed_mask(spi);
++                    self.refresh_and_collect(&state, mask);
++                } else {
++                    self.store_summary(&state, cpu);
++                }
+                 return true;
+             }
+-            ICC_SGI1R_EL1 | ICC_ASGI1R_EL1 => state.generate_sgi(cpu, value, Group::G1),
+-            ICC_SGI0R_EL1 => state.generate_sgi(cpu, value, Group::G0),
++            ICC_SGI1R_EL1 | ICC_ASGI1R_EL1 => {
++                let targets = state.generate_sgi(cpu, value, Group::G1);
++                self.refresh_and_collect(&state, targets)
++            }
++            ICC_SGI0R_EL1 => {
++                let targets = state.generate_sgi(cpu, value, Group::G0);
++                self.refresh_and_collect(&state, targets)
++            }
+             _ => {
+                 let c = &mut state.cpus[cpu];
+                 match reg {
+@@ -755,13 +938,12 @@ impl CpuInterrupts for GicV3 {
+                     r if is_ap_register(r) || r == ICC_SRE_EL1 => {}
+                     _ => return false,
+                 }
++                self.store_summary(&state, cpu);
+                 return true;
+             }
+         };
+         drop(state);
+-        if !sgi_targets.is_empty() {
+-            self.update(Some(&sgi_targets), |_| ());
+-        }
++        self.wake_cpus(wake);
+         true
+     }
+ 
+@@ -1068,4 +1250,47 @@ mod tests {
+         assert_eq!(gic.read_sysreg(0, SysReg::new(3, 0, 1, 0, 0)), None);
+         assert!(!gic.write_sysreg(0, SysReg::new(3, 0, 1, 0, 0), 0));
+     }
++
++    #[test]
++    fn set_ppi_is_idempotent_and_summary_matches_state() {
++        let (gic, woken) = gic(1);
++        linux_init(&gic);
++        gic.redistributors().write(0x1_0100, 4, 1 << 27);
++        woken.0.lock().unwrap().clear();
++        gic.set_ppi(0, 11, false);
++        assert!(woken.0.lock().unwrap().is_empty(), "unchanged low level");
++        gic.set_ppi(0, 11, true);
++        assert_eq!(*woken.0.lock().unwrap(), vec![0]);
++        assert!(gic.irq_pending(0));
++        gic.set_ppi(0, 11, true);
++        assert_eq!(
++            woken.0.lock().unwrap().len(),
++            1,
++            "unchanged high level must not wake again"
++        );
++        gic.set_ppi(0, 11, false);
++        assert!(!gic.irq_pending(0));
++        assert_eq!(
++            gic.summary[0].0.load(Ordering::Acquire),
++            gic.state.lock().unwrap().summary_bits(0)
++        );
++    }
++
++    #[test]
++    fn bitmask_tie_breaking_matches_lower_intid() {
++        let (gic, _) = gic(2);
++        linux_init(&gic);
++        let dist = gic.distributor();
++        dist.write(0x0104, 4, 0b110); // SPIs 1 and 2 (INTID 33, 34)
++        dist.write(0x0400 + 33, 1, 0x60);
++        dist.write(0x0400 + 34, 1, 0x60);
++        gic.set_spi(2, true);
++        gic.set_spi(1, true);
++        assert_eq!(gic.read_sysreg(0, ICC_IAR1_EL1), Some(33));
++        assert_eq!(gic.read_sysreg(0, ICC_IAR1_EL1), Some(SPURIOUS));
++        gic.write_sysreg(0, ICC_EOIR1_EL1, 33);
++        gic.set_spi(1, false);
++        assert!(gic.irq_pending(0));
++        assert_eq!(gic.read_sysreg(0, ICC_IAR1_EL1), Some(34));
++    }
+ }
+diff --git a/crates/crate-jit/src/backend.rs b/crates/crate-jit/src/backend.rs
+index efc97ba..2ae14d3 100644
+--- a/crates/crate-jit/src/backend.rs
++++ b/crates/crate-jit/src/backend.rs
+@@ -23,8 +23,8 @@ use crate::cache::{BlockKey, FastHasher};
+ use crate::mmu::{self, Access};
+ use crate::smp::{Remote, Smp};
+ use crate::state::{
+-    CpuState, Exit, JC_ENTRIES, JcEntry, MONITOR_CLEAR, MmuRegs, TLB_BITS, TLB_ENTRIES,
+-    TLB_INVALID, TLB_SHIFT, TlbEntry, TlbKind, offsets, tlb_index,
++    CpuState, Exit, JC_ENTRIES, JcEntry, MONITOR_CLEAR, MmuRegs, TLB_BITS, TLB_CTX_SHIFT,
++    TLB_ENTRIES, TLB_INVALID, TLB_SHIFT, TLB_TAG_VA_MASK, TlbEntry, TlbKind, offsets, tlb_index,
+ };
+ use crate::translate::{Ctx, ERET_MARKER, FETCH_ABORT, SYSTEM_WORD_MARKER};
+ 
+@@ -268,6 +268,9 @@ pub(crate) struct TlbBook {
+     /// address space can still reach (in the EL0 TLBs, which otherwise hold
+     /// only the running address space's lower-half translations).
+     shared: [bool; 4],
++    /// EL1 SoftTLB slots filled from EL0-accessible (`AP[1]=1`) pages while
++    /// `PSTATE.PAN == 0`; dropped immediately when PAN is enabled.
++    el0_in_el1: [Filled; 2],
+     /// The largest block any entry came from, as log2 of its size (0 for
+     /// none), so an invalidation of one address looks for the pieces of a
+     /// block only among the entries the largest block around it could have.
+@@ -291,11 +294,20 @@ impl TlbBook {
+             ],
+             ng_high: [false; 4],
+             shared: [false; 4],
++            el0_in_el1: [Filled::new(), Filled::new()],
+             max_shift: [0; 4],
+         }
+     }
+ 
+-    pub(crate) fn filled(&mut self, tlb: usize, i: usize, va: u64, size_shift: u32, global: bool) {
++    pub(crate) fn filled(
++        &mut self,
++        tlb: usize,
++        i: usize,
++        va: u64,
++        size_shift: u32,
++        global: bool,
++        el0_accessible: bool,
++    ) {
+         let shift = size_shift.min(64) as u8;
+         self.meta[tlb][i] = shift | if global { 0 } else { META_NG };
+         self.filled[tlb].push(i);
+@@ -308,6 +320,9 @@ impl TlbBook {
+         if high || global {
+             self.shared[tlb] = true;
+         }
++        if tlb < 2 && el0_accessible {
++            self.el0_in_el1[tlb].push(i);
++        }
+         // A piece of a block (a page, of any granule, is dropped by the
+         // pieces of the page a TLBI names).
+         if shift as u32 > mmu::PAGE_MAX_SHIFT {
+@@ -323,8 +338,21 @@ impl TlbBook {
+         self.large[tlb][1].clear();
+         self.ng_high[tlb] = false;
+         self.shared[tlb] = false;
++        if tlb < 2 {
++            self.el0_in_el1[tlb].clear();
++        }
+         self.max_shift[tlb] = 0;
+     }
++
++    fn drop_el0_in_el1(&mut self, tlb: &mut [crate::state::Tlb; 4]) {
++        for t in 0..2 {
++            let entries = &mut tlb[t].entries;
++            self.el0_in_el1[t].each(TLB_ENTRIES, |i| {
++                entries[i].tag = TLB_INVALID;
++            });
++            self.el0_in_el1[t].clear();
++        }
++    }
+ }
+ 
+ /// Which of a TLB's entry lists an invalidation visits.
+@@ -349,11 +377,17 @@ type FetchEntry = (u64, u64, u32, u32);
+ 
+ const FETCH_GLOBAL: u32 = 1 << 8;
+ 
+-/// How many context numbers there are. The number goes in an EL0 jump-cache
+-/// tag's top 16 bits, which a PC's own are all zeros or all ones; two numbers
+-/// below 0x8000 never differ by all ones, so no two (PC, context) pairs make
+-/// the same tag.
+-const CONTEXTS: u16 = 0x8000;
++/// How many EL0 context numbers there are. The number goes in an EL0
++/// jump-cache tag's top 16 bits (below 0x8000 so two pairs never collide) and
++/// in an EL0 software-TLB tag's top 12 bits (`0xfff` is reserved for
++/// `TLB_INVALID`), so EL0 uses `1..=0xffe`.
++const CONTEXTS: u16 = 0xfff;
++/// How many EL1 jump-cache generations there are.
++const EL1_GENERATIONS: u16 = 0x8000;
++
++// Index by ASID first. An ASIDE1 or VAE1 must retire every TTBR0 of
++// that ASID, without scanning all the other processes on this vCPU.
++type ContextRoots = HashMap<u64, u16, BuildHasherDefault<FastHasher>>;
+ 
+ impl FetchTlb {
+     /// The physical address `va` fetches from, the log2 size of its mapping,
+@@ -389,6 +423,9 @@ impl FetchTlb {
+ struct JcBook {
+     filled: [Filled; 2],
+     pages: [HashSet<u64, BuildHasherDefault<FastHasher>>; 2],
++    /// Jump-cache slot indices populated from each 4 KiB physical code page,
++    /// so `IC IVAU` invalidates only that page's slots instead of both caches.
++    by_pa: [HashMap<u64, Vec<u16>, BuildHasherDefault<FastHasher>>; 2],
+     /// The EL1 cache holds code from the lower half of the address space
+     /// (TTBR0), which a change of TTBR0 makes stale.
+     el1_low: bool,
+@@ -407,7 +444,7 @@ struct JcBook {
+     /// EL0 entries are tagged with a context number for the address space
+     /// (ASID and TTBR0) they were filled in, so a context switch keeps them;
+     /// retiring a context's number drops them all at once.
+-    contexts: HashMap<(u16, u64), u16, BuildHasherDefault<FastHasher>>,
++    contexts: HashMap<u32, ContextRoots, BuildHasherDefault<FastHasher>>,
+     next_context: u16,
+     /// The EL1 cache's generation (see `CpuState::jc_key`).
+     generation: u16,
+@@ -510,6 +547,7 @@ pub struct Cpu {
+     /// controller's wake count. Until either changes, nothing new can be
+     /// taken, so the dispatcher does not ask the controller again.
+     masked_at: Option<(u64, u32)>,
++    event_wait: EventWait,
+     trace: Trace,
+ }
+ 
+@@ -537,6 +575,7 @@ impl Cpu {
+             jc: JcBook {
+                 filled: [Filled::new(), Filled::new()],
+                 pages: [HashSet::default(), HashSet::default()],
++                by_pa: [HashMap::default(), HashMap::default()],
+                 el1_low: false,
+                 el0_shared: false,
+                 large: [Some(Vec::new()), Some(Vec::new())],
+@@ -552,6 +591,7 @@ impl Cpu {
+             timer_fired: [false; 2],
+             masked_pending: false,
+             masked_at: None,
++            event_wait: EventWait::default(),
+             trace: Trace::from_env(),
+         });
+         cpu.state.epilogue = epilogue_addr();
+@@ -567,15 +607,35 @@ impl Cpu {
+         unsafe { self.board.as_ref() }
+     }
+ 
+-    fn smp(&self) -> Option<&Smp> {
++    pub(crate) fn smp(&self) -> Option<&Smp> {
+         // SAFETY: set for the machine's whole run, or null.
+         unsafe { self.smp.as_ref() }
+     }
+ 
++    pub(crate) fn cpu_id(&self) -> usize {
++        self.cpu
++    }
++
+     pub fn el(&self) -> u32 {
+         ((self.state.pstate >> 2) & 3) as u32
+     }
+ 
++    pub(crate) fn pan_active(&self, el: u32) -> bool {
++        el == 1 && (self.state.pstate & PSTATE_PAN != 0)
++    }
++
++    fn set_pan(&mut self, enable: bool) {
++        if enable {
++            self.state.pstate |= PSTATE_PAN;
++            if self.state.el0_in_el1_dirty != 0 {
++                self.tlbs.drop_el0_in_el1(&mut self.state.tlb);
++                self.state.el0_in_el1_dirty = 0;
++            }
++        } else {
++            self.state.pstate &= !PSTATE_PAN;
++        }
++    }
++
+     /// Points the jump caches' empty entries at `cache`'s miss path, emptying
+     /// them, if they do not already.
+     fn bind_cache(&mut self, cache: &CodeCache) {
+@@ -590,6 +650,7 @@ impl Cpu {
+                 });
+                 self.jc.filled[el].clear();
+                 self.jc.pages[el].clear();
++                self.jc.by_pa[el].clear();
+                 self.jc.large[el] = Some(Vec::new());
+             }
+             self.jc.el1_low = false;
+@@ -788,9 +849,21 @@ impl Cpu {
+                 pc
+             };
+             let i = JcEntry::index(tag);
+-            self.state.jc[el_i].entries[i] = JcEntry { tag, host: entry };
+-            self.jc.filled[el_i].push(i);
++            // Re-entering a hot block (e.g. an exception vector) need not
++            // register it again. Keep the translation and chain checks above.
++            let slot = &mut self.state.jc[el_i].entries[i];
++            if slot.tag == tag && slot.host == entry {
++                return (entry, true);
++            }
++            if slot.host == self.jc.miss[el_i] {
++                self.jc.filled[el_i].push(i);
++            }
++            *slot = JcEntry { tag, host: entry };
+             self.jc.pages[el_i].insert(pc >> 12);
++            let slots = self.jc.by_pa[el_i].entry(pa >> 12).or_default();
++            if slots.last() != Some(&(i as u16)) {
++                slots.push(i as u16);
++            }
+             if size_shift > 12 && size_shift <= mmu::PAGE_MAX_SHIFT {
+                 // A page of a 16 or 64 KiB granule: a TLBI of any of its
+                 // pieces reaches the code.
+@@ -865,7 +938,7 @@ impl Cpu {
+             self.context_changed();
+         } else {
+             self.jc.generation += 1;
+-            if self.jc.generation == CONTEXTS {
++            if self.jc.generation == EL1_GENERATIONS {
+                 self.jc.generation = 0;
+                 self.jc.forget_chains = true;
+             }
+@@ -881,6 +954,20 @@ impl Cpu {
+         self.jc_clear(1);
+     }
+ 
++    /// Drops only the jump-cache slots filled from the 4 KiB physical page at `pa`.
++    fn drop_code_page(&mut self, pa: u64) {
++        let page = pa >> 12;
++        for el in 0..2 {
++            if let Some(slots) = self.jc.by_pa[el].remove(&page) {
++                let miss = self.jc.miss[el];
++                let entries = &mut self.state.jc[el].entries;
++                for slot in slots {
++                    entries[slot as usize] = JcEntry { tag: 0, host: miss };
++                }
++            }
++        }
++    }
++
+     /// Empties the jump caches if the code cache was emptied since they were
+     /// filled (its region filled up, or every translation was invalidated):
+     /// their entries lead into space that new code is written over, mid-block
+@@ -911,6 +998,7 @@ impl Cpu {
+         });
+         self.jc.filled[el].clear();
+         self.jc.pages[el].clear();
++        self.jc.by_pa[el].clear();
+         self.jc.large[el] = Some(Vec::new());
+         if el == 1 {
+             self.jc.el1_low = false;
+@@ -949,19 +1037,19 @@ impl Cpu {
+         for t in 0..4 {
+             self.tlb_empty(t);
+         }
++        self.state.el0_in_el1_dirty = 0;
+         self.fetch.clear();
+         self.walk.clear();
+         self.jc_flush(0);
+         self.jc_flush(1);
+     }
+ 
+-    /// Drops the data translations of the lower half of the address space (a
+-    /// change of address space). The EL0 jump cache keeps its entries: they
+-    /// are tagged with the address space's context number.
++    /// Drops the EL1 data translations of the lower half of the address space
++    /// (a change of address space). Both the EL0 software TLBs and the EL0
++    /// jump cache keep their entries: they are tagged with the address space's
++    /// context number.
+     fn flush_low(&mut self) {
+         self.counters.jc_flush_reason[1] += 1;
+-        self.tlb_empty(2);
+-        self.tlb_empty(3);
+         for t in 0..2 {
+             self.tlb_drop(t, TlbList::Low, |tag, _| tag >> (55 - 12) & 1 == 0);
+             self.tlbs.low[t].clear();
+@@ -991,29 +1079,41 @@ impl Cpu {
+         };
+         let on = m.sctlr_el1 & 1 != 0;
+         let asid = (ttbr >> 48) as u16 & width;
+-        let key = (asid, m.ttbr0_el1 & 0x0000_ffff_ffff_fffe | !on as u64);
++        let root = m.ttbr0_el1 & 0x0000_ffff_ffff_fffe | !on as u64;
+         self.asid = on.then_some(asid);
+         if let Some(smp) = self.smp() {
+             smp.set_asid(self.cpu, self.asid);
+         }
+-        let ctx = match self.jc.contexts.get(&key) {
++        let ctx = match self
++            .jc
++            .contexts
++            .get(&(asid as u32))
++            .and_then(|roots| roots.get(&root))
++        {
+             Some(&c) => c,
+             None => {
+                 if self.jc.next_context == CONTEXTS {
+-                    // Out of numbers: forget every context, and every
+-                    // chain's key with one in it.
++                    // Out of numbers: forget every context, both EL0 TLBs,
++                    // and every chain's key with one in it.
+                     self.jc.contexts.clear();
+                     self.jc.next_context = 1;
+                     self.jc_clear(0);
++                    self.tlb_empty(2);
++                    self.tlb_empty(3);
+                     self.jc.forget_chains = true;
+                 }
+                 let c = self.jc.next_context;
+                 self.jc.next_context += 1;
+-                self.jc.contexts.insert(key, c);
++                self.jc
++                    .contexts
++                    .entry(asid as u32)
++                    .or_default()
++                    .insert(root, c);
+                 c
+             }
+         };
+         self.state.jc_key[0] = (ctx as u64) << 48;
++        self.state.tlb_key = (ctx as u64) << TLB_CTX_SHIFT;
+     }
+ 
+     /// Retires the context numbers of address space `asid` (every one with
+@@ -1021,22 +1121,21 @@ impl Cpu {
+     fn retire_contexts(&mut self, asid: Option<u16>) {
+         match asid {
+             Some(a) => {
+-                self.jc.contexts.retain(|&(ctx_asid, _), _| ctx_asid != a);
+-                self.context_changed();
++                if self.jc.contexts.remove(&(a as u32)).is_some()
++                    && self.asid.is_none_or(|running| running == a)
++                {
++                    self.context_changed();
++                }
+             }
+             None => self.jc_flush(0),
+         }
+     }
+ 
+     /// Drops every non-global translation of address space `asid` (TLBI
+-    /// ASIDE1): the data TLBs hold only the running address space's, and its
+-    /// code in the jump cache goes by retiring its context numbers.
++    /// ASIDE1): EL0 TLB and jump-cache entries go in O(1) by retiring the
++    /// address space's context numbers.
+     fn flush_user(&mut self, asid: u16) {
+         self.counters.jc_flush_reason[2] += 1;
+-        if self.asid.is_none_or(|running| running == asid) {
+-            self.tlb_empty(2);
+-            self.tlb_empty(3);
+-        }
+         for t in 0..2 {
+             let list = if self.tlbs.ng_high[t] {
+                 TlbList::All
+@@ -1047,7 +1146,12 @@ impl Cpu {
+         }
+         self.fetch.clear();
+         self.walk.clear();
++        let prev_key = self.state.tlb_key;
+         self.retire_contexts(Some(asid));
++        if self.asid.is_none_or(|running| running == asid) && self.state.tlb_key == prev_key {
++            self.tlb_empty(2);
++            self.tlb_empty(3);
++        }
+         if self.jc.el1_low {
+             self.jc_flush(1);
+         }
+@@ -1058,28 +1162,56 @@ impl Cpu {
+     fn flush_va(&mut self, va: u64, asid: Option<u16>) {
+         let page = va >> 12;
+         let half = ((va >> 55) & 1) as usize;
+-        // The EL0 TLBs hold the running address space's lower-half
+-        // translations, and only those unless they hold a global or an
+-        // upper-half one, which a TLBI for any address space reaches.
+-        let other = half == 1 || asid.is_some_and(|a| self.asid.is_some_and(|r| r != a));
++        // Collect target ASID's context numbers so inactive ASIDs' cached EL0
++        // TLB entries are invalidated too, without borrowing `self.jc` across
++        // `tlb_drop`.
++        let mut ctx_buf = [0u16; 8];
++        let mut ctx_vec = Vec::new();
++        let target_ctxs: &[u16] = match asid.and_then(|a| self.jc.contexts.get(&(a as u32))) {
++            None => &[],
++            Some(roots) if roots.len() <= ctx_buf.len() => {
++                for (dst, &c) in ctx_buf.iter_mut().zip(roots.values()) {
++                    *dst = c;
++                }
++                &ctx_buf[..roots.len()]
++            }
++            Some(roots) => {
++                ctx_vec.extend(roots.values().copied());
++                &ctx_vec
++            }
++        };
++        let all_el0_ctxs = asid.is_none() || self.asid.is_none();
+         // The page the address is in: several entries with a 16 or 64 KiB
+         // granule.
+         let page_shift = mmu::page_shift_of(&self.state.mmu, va);
+         let first = va >> page_shift << page_shift;
+         for t in 0..4 {
+             let el0 = t == tlb_index(0, TlbKind::Load) || t == tlb_index(0, TlbKind::Store);
+-            if other && el0 && !self.tlbs.shared[t] {
++            if el0 && !all_el0_ctxs && half == 0 && target_ctxs.is_empty() && !self.tlbs.shared[t] {
+                 continue;
+             }
++            let tag_matches = |tag: u64, meta: u8| -> bool {
++                if !el0 || all_el0_ctxs || half == 1 || (meta & META_NG) == 0 {
++                    return true;
++                }
++                let ctx = (tag >> TLB_CTX_SHIFT) as u16;
++                target_ctxs.contains(&ctx)
++            };
+             for piece in (first..first + (1 << page_shift)).step_by(1 << TLB_SHIFT) {
+                 let i = TlbEntry::index(t, piece);
+-                if self.state.tlb[t].entries[i].tag == piece >> TLB_SHIFT {
+-                    self.state.tlb[t].entries[i].tag = TLB_INVALID;
++                let e = &mut self.state.tlb[t].entries[i];
++                if e.tag != TLB_INVALID
++                    && (e.tag & TLB_TAG_VA_MASK) == piece >> TLB_SHIFT
++                    && tag_matches(e.tag, self.tlbs.meta[t][i])
++                {
++                    e.tag = TLB_INVALID;
+                 }
+             }
+             let covers = |tag: u64, meta: u8| {
+                 let shift = (meta & !META_NG) as u32;
+-                shift >= 64 || (shift > 12 && (tag << 12) >> shift == va >> shift)
++                let in_block = shift >= 64
++                    || (shift > 12 && ((tag & TLB_TAG_VA_MASK) << 12) >> shift == va >> shift);
++                in_block && tag_matches(tag, meta)
+             };
+             let max = self.tlbs.max_shift[t] as u32;
+             if self.tlbs.large[t][half].overflowed() && max > 12 && max - 12 < TLB_BITS {
+@@ -1118,16 +1250,24 @@ impl Cpu {
+         }
+     }
+ 
+-    /// Applies an operation another CPU (or this one) asked for.
+-    fn apply(&mut self, op: Remote, cache: &mut CodeCache) {
++    /// Applies a TLB maintenance operation without touching the code cache.
++    pub(crate) fn apply_tlb(&mut self, op: Remote) {
+         match op {
+             Remote::FlushAll => self.flush_all(),
+             Remote::FlushVa(va, asid) => self.flush_va(va, asid),
+             Remote::FlushUser(asid) => self.flush_user(asid),
++            Remote::CodePage(_) | Remote::CodeAll => {}
++        }
++    }
++
++    /// Applies an operation another CPU (or this one) asked for.
++    fn apply(&mut self, op: Remote, cache: &mut CodeCache) {
++        match op {
++            Remote::FlushAll | Remote::FlushVa(_, _) | Remote::FlushUser(_) => self.apply_tlb(op),
+             Remote::CodePage(pa) => {
+                 if cache.invalidate_page(pa) {
+                     self.counters.jc_flush_reason[4] += 1;
+-                    self.code_dropped();
++                    self.drop_code_page(pa);
+                 }
+             }
+             Remote::CodeAll => {
+@@ -1191,8 +1331,16 @@ const EC_SOFTWARE_STEP_LOWER: u64 = 0x32;
+ const EC_SOFTWARE_STEP_SAME: u64 = 0x33;
+ const EC_WATCHPOINT_LOWER: u64 = 0x34;
+ const EC_WATCHPOINT_SAME: u64 = 0x35;
++/// PSTATE.SSBS (Speculative Store Bypass Safe, Armv8.0-SSBS/v8.5) in `state.pstate`.
++const PSTATE_SSBS: u64 = 1 << 12;
+ /// PSTATE.SS, the software-step bit, in `state.pstate`.
+ const PSTATE_SS: u64 = 1 << 21;
++/// PSTATE.PAN (Privileged Access Never, Armv8.1) in `state.pstate`.
++const PSTATE_PAN: u64 = 1 << 22;
++/// SCTLR_EL1.SPAN: leave PSTATE.PAN unchanged on exception entry to EL1.
++const SCTLR_SPAN: u64 = 1 << 23;
++/// SCTLR_EL1.DSSBS: default PSTATE.SSBS value on exception entry to EL1.
++const SCTLR_DSSBS: u64 = 1 << 44;
+ pub(crate) const WATCHPOINT_KIND: u64 = 2;
+ const DATA_ABORT_KIND: u64 = 1;
+ 
+@@ -1228,6 +1376,7 @@ impl Cpu {
+         s.pc = pc;
+         s.nzcv = 0;
+         s.pstate = (1 << PSTATE_EL_SHIFT) | PSTATE_SPSEL | PSTATE_DAIF; // EL1h, masked
++        s.el0_in_el1_dirty = 0;
+         s.v = [[0; 16]; 32];
+         set_fpcr(0);
+         set_fpsr(0);
+@@ -1254,6 +1403,29 @@ impl Cpu {
+         let board = self.board;
+         // SAFETY: the board outlives the run.
+         let board = unsafe { &*board };
++        // Recheck at interrupt and wait boundaries, off the block hot path.
++        let mut applied = None;
++        let mut update_qos = || {
++            let requested = board.run.qos();
++            if requested != applied {
++                if let Some(qos) = requested {
++                    crate_host::apply_worker_qos(qos);
++                }
++                applied = requested;
++            }
++        };
++        if board.run.qos().is_none() {
++            use crate_core::run::WorkerQos;
++            let default = cfg!(target_os = "ios")
++                && std::env::var("CRATE_VCPU_QOS").as_deref() == Ok("default");
++            crate_host::apply_worker_qos(if default {
++                WorkerQos::Default
++            } else {
++                WorkerQos::Initiated
++            });
++        }
++        update_qos();
++        self.event_wait = EventWait::default();
+         let mut chain: Option<(u64, u64)> = None;
+         self.service_timer(board);
+         loop {
+@@ -1267,6 +1439,7 @@ impl Cpu {
+                 chain = None;
+             }
+             if kicked {
++                update_qos();
+                 chain = None;
+                 self.apply_remote(cache);
+                 self.service_timer(board);
+@@ -1321,8 +1494,20 @@ impl Cpu {
+                 self.apply_remote(cache);
+                 continue;
+             }
++            struct InGuestGuard<'a> {
++                smp: &'a Smp,
++                cpu: usize,
++            }
++            impl Drop for InGuestGuard<'_> {
++                fn drop(&mut self) {
++                    self.smp.set_in_guest(self.cpu, false);
++                }
++            }
++            smp.set_in_guest(self.cpu, true);
++            let in_guest = InGuestGuard { smp, cpu: self.cpu };
+             // SAFETY: the state is a stable heap box for the whole dispatch run.
+             let code = unsafe { crate_jit_enter(&mut *self.state) } as u32;
++            drop(in_guest);
+             smp.leave(self.cpu);
+             let missed = self.take_pending_chain(cache, epoch);
+             // One instruction ran: leave active-pending unless it faulted.
+@@ -1360,7 +1545,11 @@ impl Cpu {
+                     _ => {}
+                 }
+             }
+-            match Exit::from_u32(code) {
++            let exit = Exit::from_u32(code);
++            if !matches!(exit, Some(Exit::WaitForEvent | Exit::Branch)) {
++                self.event_wait.streak = 0;
++            }
++            match exit {
+                 Some(Exit::Branch) => {
+                     self.state.pc = self.state.next_pc;
+                     let site = match self.state.chain_site {
+@@ -1374,10 +1563,22 @@ impl Cpu {
+                 Some(Exit::WaitForInterrupt) => {
+                     self.state.pc = self.state.next_pc;
+                     self.wait_for_interrupt(board, cache);
++                    update_qos();
+                 }
+                 Some(Exit::WaitForEvent) => {
+                     self.state.pc = self.state.next_pc;
+-                    std::thread::yield_now();
++                    let delay = self.event_wait.delay_us(self.state.pc);
++                    if delay == 0 {
++                        for _ in 0..16 {
++                            std::hint::spin_loop();
++                        }
++                    } else if let Some(smp) = self.smp() {
++                        update_qos();
++                        let ticks = (crate_host::jit::counter::frequency() * delay).div_ceil(1_000_000);
++                        let until = self.guest_counter().saturating_add(ticks);
++                        let deadline = self.timer_deadline().map_or(until, |d| d.min(until));
++                        smp.sleep(self.cpu, Some(deadline));
++                    }
+                 }
+                 Some(Exit::Sysreg) => {
+                     self.handle_sysreg(board, cache);
+@@ -1659,6 +1860,14 @@ impl Cpu {
+         self.set_el(1);
+         self.state.pstate |= PSTATE_SPSEL | PSTATE_DAIF; // EL1h, all masked
+         self.state.pstate &= !PSTATE_SS;
++        if self.state.mmu.sctlr_el1 & SCTLR_DSSBS != 0 {
++            self.state.pstate |= PSTATE_SSBS;
++        } else {
++            self.state.pstate &= !PSTATE_SSBS;
++        }
++        if self.state.mmu.sctlr_el1 & SCTLR_SPAN == 0 {
++            self.set_pan(true);
++        }
+ 
+         let base = self.state.banked.vbar_el1 & !0x7ff;
+         let origin = if from_el == 0 { 0x400 } else { 0x200 };
+@@ -1679,12 +1888,16 @@ impl Cpu {
+             self.state.banked.sp_el1 = self.state.sp;
+             self.state.sp = self.state.banked.sp_el0;
+         }
++        let next_pan = spsr & PSTATE_PAN != 0;
+         self.state.monitor = MONITOR_CLEAR;
+         self.state.nzcv = spsr & 0xf000_0000;
+         self.state.pstate = (spsr & (0xf << 6)) // DAIF
++            | (spsr & PSTATE_SSBS)
+             | (spsr & PSTATE_SS) // software-step
++            | (self.state.pstate & PSTATE_PAN) // preserve so set_pan detects 0 -> 1
+             | (((spsr >> 2) & 3) << PSTATE_EL_SHIFT)
+             | (spsr & PSTATE_SPSEL);
++        self.set_pan(next_pan);
+         self.state.pc = self.state.banked.elr_el1;
+         if self.masked_pending {
+             self.recheck_interrupts();
+@@ -1695,7 +1908,9 @@ impl Cpu {
+         let m = ((self.el() as u64) << 2) | (self.state.pstate & PSTATE_SPSEL);
+         (self.state.nzcv & 0xf000_0000)
+             | (self.state.pstate & (0xf << 6))
++            | (self.state.pstate & PSTATE_SSBS)
+             | (self.state.pstate & PSTATE_SS)
++            | (self.state.pstate & PSTATE_PAN)
+             | m
+     }
+ 
+@@ -2136,26 +2351,47 @@ impl crate_core::board::CpuBackend for Jit {
+         for window in board.memory.windows() {
+             window.detach();
+         }
++        crate_host::ram::release_allocator_memory();
+         Ok(board.run.reason().unwrap_or(StopReason::Killed))
+     }
+ }
+ 
+-/// Asks the host to run this thread as work the user is waiting on: on a
+-/// host with cores of two kinds the default class may put a vCPU on a slow
+-/// one while other work runs. Not the class of the user interface itself,
+-/// which a busy guest would then compete with.
+-fn user_initiated_thread() {
+-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+-    // SAFETY: changes only the calling thread's QoS class.
+-    unsafe {
+-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
++/// Keep short lock handoffs cheap. SEV is a hint in this backend, so never
++/// sleep indefinitely waiting for it. Kicks and the guest timer can end the
++/// backoff early. A loop branch may separate successive WFE instructions.
++#[derive(Default)]
++struct EventWait {
++    pc: u64,
++    streak: u8,
++}
++
++impl EventWait {
++    fn delay_us(&mut self, pc: u64) -> u64 {
++        if self.pc != pc {
++            self.pc = pc;
++            self.streak = 0;
++        }
++        self.streak = self.streak.saturating_add(1);
++        match self.streak {
++            1..=8 => 0,
++            9..=12 => 8,
++            13..=16 => 16,
++            _ => 32,
++        }
+     }
+ }
+ 
+ impl Cpu {
+     /// Starts the CPU each time it is turned on, until the machine stops.
+     fn power_cycle(&mut self, board: &Board, cache: &mut CodeCache) {
+-        user_initiated_thread();
++        struct CurrentCpuGuard;
++        impl Drop for CurrentCpuGuard {
++            fn drop(&mut self) {
++                crate::smp::set_current_cpu(None);
++            }
++        }
++        crate::smp::set_current_cpu(Some(self.cpu));
++        let _current_cpu = CurrentCpuGuard;
+         let mut start = (self.cpu == 0).then_some((board.boot.pc, board.boot.x));
+         loop {
+             let (pc, x) = match start.take() {
+@@ -2259,11 +2495,19 @@ impl Cpu {
+             let op2 = (word >> 5) & 7;
+             let crm = (word >> 8) & 0xf;
+             match (op1, op2) {
++                (0b000, 0b100) => self.set_pan(crm & 1 != 0), // PAN
+                 (0b000, 0b101) => {
+                     // SPSel.
+                     self.state.pstate =
+                         (self.state.pstate & !PSTATE_SPSEL) | ((crm as u64 & 1) * PSTATE_SPSEL);
+                 }
++                (0b011, 0b001) => {
++                    if crm & 1 != 0 {
++                        self.state.pstate |= PSTATE_SSBS;
++                    } else {
++                        self.state.pstate &= !PSTATE_SSBS;
++                    }
++                }
+                 (0b011, 0b110) => self.set_daif(crm, true), // DAIFSet
+                 (0b011, 0b111) => self.set_daif(crm, false), // DAIFClr
+                 _ => {}
+@@ -2424,10 +2668,14 @@ impl Cpu {
+             // its CPU information at boot.
+             r if r == sr::AIDR_EL1 => 0,
+             r if r == sr::ID_AA64MMFR0_EL1 => ID_AA64MMFR0,
++            r if r == sr::ID_AA64MMFR1_EL1 => ID_AA64MMFR1,
+             r if r == sr::ID_AA64PFR0_EL1 => ID_AA64PFR0,
++            r if r == sr::ID_AA64PFR1_EL1 => ID_AA64PFR1,
+             r if r == sr::ID_AA64DFR0_EL1 => ID_AA64DFR0,
+             r if r == sr::ID_AA64ISAR0_EL1 => ID_AA64ISAR0,
+             r if r == sr::ID_AA64ISAR1_EL1 => ID_AA64ISAR1,
++            r if r == sr::PAN => self.state.pstate & PSTATE_PAN,
++            r if r == sr::SSBS => self.state.pstate & PSTATE_SSBS,
+             r if r == sr::OSLSR_EL1 => {
+                 // OSLM = 0b10 (the v8 model), OSLK (bit 1) from the OS lock.
+                 0b1000 | (self.state.debug.oslock & 2)
+@@ -2549,6 +2797,10 @@ impl Cpu {
+             r if r == sr::SPSEL => {
+                 self.state.pstate = (self.state.pstate & !PSTATE_SPSEL) | (value & PSTATE_SPSEL)
+             }
++            r if r == sr::PAN => self.set_pan(value & PSTATE_PAN != 0),
++            r if r == sr::SSBS => {
++                self.state.pstate = (self.state.pstate & !PSTATE_SSBS) | (value & PSTATE_SSBS)
++            }
+             r if r == sr::MDSCR_EL1 => {
+                 self.state.banked.mdscr_el1 = value;
+                 // MDSCR.SS / MDE change whether blocks must step; re-translate.
+@@ -2617,15 +2869,20 @@ fn debug_reg(r: SysReg) -> Option<(DebugReg, usize)> {
+ pub(crate) const CTR_EL0: u64 = (1 << 31) | (1 << 28) | (3 << 24) | (4 << 16) | (3 << 14) | 4;
+ /// DCZID_EL0: DC ZVA allowed, 64-byte blocks (4 words << 4).
+ pub(crate) const DCZID_EL0: u64 = 0x4;
+-/// MIDR_EL1: a generic Cortex-A.
+-pub(crate) const MIDR_EL1: u64 = 0x410f_d080;
+-/// ID_AA64MMFR0_EL1: PARange 40-bit (2) and all three granules supported —
+-/// 4 KiB (TGran4=0), 16 KiB (TGran16=1) and 64 KiB (TGran64=0) — but **without**
+-/// the 52-bit (LPA2) variants (TGran4=1 / TGran16=2), which the MMU does not
+-/// model. Advertising LPA2 made Linux build 52-bit page tables and fault.
+-const ID_AA64MMFR0: u64 = 0x0000_0000_0010_0002;
+-/// ID_AA64PFR0_EL1: EL0 and EL1 at AArch64 only, FP and AdvSIMD present, no SVE.
+-const ID_AA64PFR0: u64 = 0x0000_0000_0000_0011;
++/// MIDR_EL1: generic Armv8 implementer/part not matching Cortex-A72 errata lists.
++pub(crate) const MIDR_EL1: u64 = 0x410f_d000;
++/// ID_AA64MMFR0_EL1: PARange 40-bit (2), 16-bit ASIDs (ASIDBits=2), and all
++/// three granules supported — 4 KiB (TGran4=0), 16 KiB (TGran16=1) and 64 KiB
++/// (TGran64=0) — without LPA2 (TGran4=1 / TGran16=2), which the MMU does not model.
++const ID_AA64MMFR0: u64 = 0x0000_0000_0010_0022;
++/// ID_AA64MMFR1_EL1: FEAT_PAN (PAN=1).
++const ID_AA64MMFR1: u64 = 1 << 20;
++/// ID_AA64PFR0_EL1: EL0 and EL1 at AArch64 only, FP and AdvSIMD present, no SVE,
++/// plus CSV2=3 (`FEAT_CSV2_3`) and CSV3=1 (software translator has no speculative
++/// side channels or branch history injection).
++const ID_AA64PFR0: u64 = (1 << 60) | (3 << 56) | 0x0011;
++/// ID_AA64PFR1_EL1: FEAT_SSBS2 (SSBS=2, bits [7:4]).
++const ID_AA64PFR1: u64 = 2 << 4;
+ /// ID_AA64DFR0_EL1: debug architecture v8, 6 breakpoints and 4 watchpoints,
+ /// PMUVer 0 (so the PMU tests skip rather than fail).
+ const ID_AA64DFR0: u64 = 0x0000_0000_1035_0006;
+@@ -2673,6 +2930,8 @@ mod sr {
+     pub const SP_EL0: SysReg = SysReg::new(3, 0, 4, 1, 0);
+     pub const SP_EL1: SysReg = SysReg::new(3, 4, 4, 1, 0);
+     pub const SPSEL: SysReg = SysReg::new(3, 0, 4, 2, 0);
++    pub const PAN: SysReg = SysReg::new(3, 0, 4, 2, 3);
++    pub const SSBS: SysReg = SysReg::new(3, 3, 4, 2, 6);
+     pub const DAIF: SysReg = SysReg::new(3, 3, 4, 2, 1);
+     pub const NZCV: SysReg = SysReg::new(3, 3, 4, 2, 0);
+     pub const FPCR: SysReg = SysReg::new(3, 3, 4, 4, 0);
+@@ -2689,10 +2948,12 @@ mod sr {
+     pub const AIDR_EL1: SysReg = SysReg::new(3, 1, 0, 0, 7);
+     pub const CSSELR_EL1: SysReg = SysReg::new(3, 2, 0, 0, 0);
+     pub const ID_AA64PFR0_EL1: SysReg = SysReg::new(3, 0, 0, 4, 0);
++    pub const ID_AA64PFR1_EL1: SysReg = SysReg::new(3, 0, 0, 4, 1);
+     pub const ID_AA64DFR0_EL1: SysReg = SysReg::new(3, 0, 0, 5, 0);
+     pub const ID_AA64ISAR0_EL1: SysReg = SysReg::new(3, 0, 0, 6, 0);
+     pub const ID_AA64ISAR1_EL1: SysReg = SysReg::new(3, 0, 0, 6, 1);
+     pub const ID_AA64MMFR0_EL1: SysReg = SysReg::new(3, 0, 0, 7, 0);
++    pub const ID_AA64MMFR1_EL1: SysReg = SysReg::new(3, 0, 0, 7, 1);
+     pub const MDSCR_EL1: SysReg = SysReg::new(2, 0, 0, 2, 2);
+     pub const OSLAR_EL1: SysReg = SysReg::new(2, 0, 1, 0, 4);
+     pub const OSLSR_EL1: SysReg = SysReg::new(2, 0, 1, 1, 4);
+@@ -2712,6 +2973,20 @@ mod sr {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn event_backoff_is_bounded_and_site_specific() {
++        let mut wait = EventWait::default();
++        for _ in 0..8 {
++            assert_eq!(wait.delay_us(0x1000), 0);
++        }
++        assert_eq!(wait.delay_us(0x1000), 8);
++        for _ in 0..512 {
++            assert!((8..=32).contains(&wait.delay_us(0x1000)));
++        }
++        assert_eq!(wait.delay_us(0x1000), 32);
++        assert_eq!(wait.delay_us(0x2000), 0);
++    }
++
+     #[test]
+     fn epilogue_symbol_resolves() {
+         assert_ne!(CodeCache::epilogue_addr(), 0);
+@@ -2764,15 +3039,17 @@ mod tests {
+     /// `t`, as a fill would.
+     fn put(cpu: &mut Cpu, t: usize, va: u64, shift: u32, global: bool) {
+         let i = TlbEntry::index(t, va);
++        let key = if t >= 2 { cpu.state.tlb_key } else { 0 };
+         cpu.state.tlb[t].entries[i] = TlbEntry {
+-            tag: va >> 12,
++            tag: TlbEntry::tag_for(va) | key,
+             delta: 0,
+         };
+-        cpu.tlbs.filled(t, i, va, shift, global);
++        cpu.tlbs.filled(t, i, va, shift, global, false);
+     }
+ 
+     fn holds(cpu: &Cpu, t: usize, va: u64) -> bool {
+-        cpu.state.tlb[t].entries[TlbEntry::index(t, va)].tag == va >> 12
++        let key = if t >= 2 { cpu.state.tlb_key } else { 0 };
++        cpu.state.tlb[t].entries[TlbEntry::index(t, va)].tag == (TlbEntry::tag_for(va) | key)
+     }
+ 
+     #[test]
+@@ -3094,6 +3371,384 @@ mod tests {
+         assert_eq!(err.fsc & 0x3c, 0x0c, "STTR takes a permission fault at EL0");
+     }
+ 
++    #[test]
++    fn pan_blocks_el1_access_to_user_pages_and_allows_unprivileged() {
++        let (mut cpu, va, pa_a, _pa_b) = two_page_cpu();
++        let l3 = 0x4000_0000 + 0x10_3000;
++        // Remap `va` as AP=0b01 (EL0 RW, EL1 RW when PAN=0).
++        let leaf = pa_a | 3 | (1 << 10) | (1 << 6);
++        cpu.mem
++            .write_u64(l3 + ((va >> 12) & 0x1ff) * 8, leaf)
++            .unwrap();
++        cpu.mem.write_u64(pa_a, 0xfeed_face_cafe_babe).unwrap();
++        cpu.state.x[1] = va;
++
++        // With PAN=0, EL1 LDR succeeds and fills EL1 Load+Store TLBs.
++        cpu.set_pan(false);
++        assert!(cpu.memory_access(0xf940_0020, 0).is_ok());
++        assert_eq!(cpu.state.x[0], 0xfeed_face_cafe_babe);
++        let t_load = tlb_index(1, TlbKind::Load);
++        assert!(holds(&cpu, t_load, va));
++
++        // Enabling PAN drops EL0-accessible entries from EL1 TLBs and faults LDR.
++        cpu.set_pan(true);
++        assert!(!holds(&cpu, t_load, va));
++        let err = cpu.memory_access(0xf940_0020, 0).unwrap_err();
++        assert_eq!(err.fsc & 0x3c, 0x0c, "EL1 LDR faults under PAN");
++
++        // Unprivileged LDTR still succeeds under PAN.
++        cpu.state.x[2] = 0;
++        assert!(cpu.memory_access(0xf840_0822, 0).is_ok());
++        assert_eq!(cpu.state.x[2], 0xfeed_face_cafe_babe);
++    }
++
++    #[test]
++    fn exception_entry_sets_pan_when_span_clear_and_eret_restores() {
++        let (mut cpu, _, _, _) = two_page_cpu();
++        cpu.state.mmu.sctlr_el1 = 1; // SPAN = 0
++        cpu.state.pstate = 0b0101; // EL1h, PAN = 0
++        cpu.take_exception_kind(ExcKind::Sync, None, None, 0x1000);
++        assert_ne!(cpu.state.pstate & PSTATE_PAN, 0);
++        assert_eq!(cpu.state.banked.spsr_el1 & PSTATE_PAN, 0);
++        cpu.eret();
++        assert_eq!(cpu.state.pstate & PSTATE_PAN, 0);
++
++        // With SPAN=1, PAN stays clear on exception entry.
++        cpu.state.mmu.sctlr_el1 = 1 | SCTLR_SPAN;
++        cpu.take_exception_kind(ExcKind::Sync, None, None, 0x2000);
++        assert_eq!(cpu.state.pstate & PSTATE_PAN, 0);
++
++        // Returning via ERET with SPSR.PAN=1 re-enables PAN.
++        cpu.state.banked.spsr_el1 = 0b0101 | PSTATE_PAN;
++        cpu.eret();
++        assert_ne!(cpu.state.pstate & PSTATE_PAN, 0);
++    }
++
++    #[test]
++    fn retiring_an_asid_retires_all_its_roots_only() {
++        let (mut cpu, ..) = two_page_cpu();
++        cpu.state.mmu.tcr_el1 = 16 | (1 << 36);
++        cpu.state.mmu.sctlr_el1 = 1;
++        let select = |cpu: &mut Cpu, asid: u64, base: u64| {
++            cpu.state.mmu.ttbr0_el1 = (asid << 48) | base;
++            cpu.context_changed();
++            cpu.state.jc_key[0]
++        };
++        let a = select(&mut cpu, 1, 0x1000);
++        let b = select(&mut cpu, 1, 0x2000);
++        let c = select(&mut cpu, 257, 0x1000);
++        cpu.retire_contexts(Some(1));
++        assert_eq!(cpu.state.jc_key[0], c);
++        assert_eq!(select(&mut cpu, 257, 0x1000), c);
++        assert_ne!(select(&mut cpu, 1, 0x1000), a);
++        assert_ne!(select(&mut cpu, 1, 0x2000), b);
++        let running = cpu.state.jc_key[0];
++        cpu.retire_contexts(Some(1));
++        assert_ne!(cpu.state.jc_key[0], running);
++    }
++
++    #[test]
++    fn el0_tlb_survives_context_switch_and_isolates_address_spaces() {
++        use crate::asm;
++        use crate_core::memory::{HeapRam, RamBlock};
++        const RAM: u64 = 0x4000_0000;
++        let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x10_0000).unwrap());
++        let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
++        let (va_code, va_data) = (0x10_0000u64, 0x20_0000u64);
++        let (pa_code, pa_d1, pa_d2) = (RAM + 0x1000, RAM + 0x2000, RAM + 0x3000);
++        // Single load + grouped accesses off x2 (data VA): preserves flags across check.
++        let code = [
++            0xf940_0040u32, // ldr x0, [x2]
++            0xf940_0441,    // ldr x1, [x2, #8]
++            0xf940_0843,    // ldr x3, [x2, #16]
++            asm::brk(1),
++        ];
++        for (i, &w) in code.iter().enumerate() {
++            mem.write_u32(pa_code + 4 * i as u64, w).unwrap();
++        }
++        mem.write_u64(pa_d1, 0x1111_2222_3333_4444).unwrap();
++        mem.write_u64(pa_d1 + 8, 0xaaaa).unwrap();
++        mem.write_u64(pa_d1 + 16, 0xbbbb).unwrap();
++        mem.write_u64(pa_d2, 0x5555_6666_7777_8888).unwrap();
++        mem.write_u64(pa_d2 + 8, 0xcccc).unwrap();
++        mem.write_u64(pa_d2 + 16, 0xdddd).unwrap();
++
++        let tables = |root: u64| [root, root + 0x1000, root + 0x2000, root + 0x3000];
++        let (t1, t2) = (tables(RAM + 0x8_0000), tables(RAM + 0x9_0000));
++        let leaf_slot = |t: [u64; 4], va: u64| t[3] + ((va >> 12) & 0x1ff) * 8;
++        let leaf = |pa: u64| pa | 3 | (1 << 10) | (1 << 6) | (1 << 11);
++        for (t, d) in [(t1, pa_d1), (t2, pa_d2)] {
++            for level in 0..3 {
++                let shift = 39 - 9 * level;
++                mem.write_u64(t[level] + ((va_code >> shift) & 0x1ff) * 8, t[level + 1] | 3)
++                    .unwrap();
++                mem.write_u64(t[level] + ((va_data >> shift) & 0x1ff) * 8, t[level + 1] | 3)
++                    .unwrap();
++            }
++            mem.write_u64(leaf_slot(t, va_code), leaf(pa_code)).unwrap();
++            mem.write_u64(leaf_slot(t, va_data), leaf(d)).unwrap();
++        }
++        let mut cpu = Cpu::new(mem);
++        let mut cache = CodeCache::with_mode(1 << 20, true).unwrap();
++        cpu.state.mmu = MmuRegs {
++            sctlr_el1: 1,
++            tcr_el1: 16,
++            ..Default::default()
++        };
++        let ttbr0 = |cpu: &mut Cpu, t: [u64; 4], asid: u64| {
++            cpu.state.mmu.ttbr0_el1 = t[0] | (asid << 48);
++            cpu.context_changed();
++            cpu.flush_low();
++        };
++        let run = |cpu: &mut Cpu, cache: &mut CodeCache| {
++            cpu.state.pstate = 0; // EL0t
++            cpu.state.nzcv = 0xa000_0000;
++            cpu.state.x[2] = va_data;
++            cpu.state.pc = va_code;
++            let stop = cpu.run(cache);
++            assert_eq!(stop, Stop::Brk(1));
++            assert_eq!(cpu.state.nzcv, 0xa000_0000, "TLB check must preserve NZCV");
++            (cpu.state.x[0], cpu.state.x[1], cpu.state.x[3])
++        };
++        let t_load = tlb_index(0, TlbKind::Load);
++        ttbr0(&mut cpu, t1, 1);
++        assert_eq!(
++            run(&mut cpu, &mut cache),
++            (0x1111_2222_3333_4444, 0xaaaa, 0xbbbb)
++        );
++        assert!(holds(&cpu, t_load, va_data));
++        ttbr0(&mut cpu, t2, 2);
++        // Same VA maps to a different frame and different context tag.
++        assert!(!holds(&cpu, t_load, va_data));
++        assert_eq!(
++            run(&mut cpu, &mut cache),
++            (0x5555_6666_7777_8888, 0xcccc, 0xdddd)
++        );
++        // Place ASID 1 on a distinct VA to verify both survive context switch without evicting each other.
++        let va_keep = 0x20_1000u64;
++        ttbr0(&mut cpu, t1, 1);
++        put(&mut cpu, t_load, va_keep, 12, false);
++        ttbr0(&mut cpu, t2, 2);
++        assert_eq!(
++            run(&mut cpu, &mut cache),
++            (0x5555_6666_7777_8888, 0xcccc, 0xdddd)
++        );
++        let slow_before = cpu.counters.slow_mem;
++        ttbr0(&mut cpu, t1, 1);
++        assert!(holds(&cpu, t_load, va_keep), "ASID 1 TLB entry survived switch");
++        assert_eq!(
++            run(&mut cpu, &mut cache),
++            (0x1111_2222_3333_4444, 0xaaaa, 0xbbbb)
++        );
++        // Re-fill va_data for ASID 1, verify warm hit on second switch back (va_data != va_keep).
++        let va_keep2 = 0x20_2000u64;
++        ttbr0(&mut cpu, t2, 2);
++        let t2_key = cpu.state.tlb_key;
++        put(&mut cpu, t_load, va_keep2, 12, false);
++        ttbr0(&mut cpu, t1, 1);
++        assert_eq!(cpu.counters.slow_mem, slow_before + 1);
++        assert!(holds(&cpu, t_load, va_data));
++        let slow_warm = cpu.counters.slow_mem;
++        // Switching to ASID 2 touching only va_keep2 leaves ASID 1's va_data hot.
++        ttbr0(&mut cpu, t2, 2);
++        assert_eq!(cpu.state.tlb_key, t2_key);
++        assert!(holds(&cpu, t_load, va_keep2));
++        ttbr0(&mut cpu, t1, 1);
++        assert!(holds(&cpu, t_load, va_data));
++        assert_eq!(
++            run(&mut cpu, &mut cache),
++            (0x1111_2222_3333_4444, 0xaaaa, 0xbbbb)
++        );
++        assert_eq!(cpu.counters.slow_mem, slow_warm, "warm EL0 TLB hit avoids slow path");
++    }
++
++    #[test]
++    fn flush_va_drops_inactive_asid_el0_tlb_entry() {
++        let (mut cpu, ..) = two_page_cpu();
++        let t = tlb_index(0, TlbKind::Load);
++        let (va_shared, va_other) = (0x7_0000_1000u64, 0x7_0000_2000u64);
++        cpu.state.mmu.ttbr0_el1 = (1 << 48) | 0x1000;
++        cpu.context_changed();
++        put(&mut cpu, t, va_shared, 12, false);
++        put(&mut cpu, t, va_other, 12, false);
++        // Switch to ASID 2 and put va_other there too.
++        cpu.state.mmu.ttbr0_el1 = (2 << 48) | 0x2000;
++        cpu.context_changed();
++        put(&mut cpu, t, va_other, 12, false);
++        // Flush va_shared (and va_other) for inactive ASID 1.
++        cpu.flush_va(va_shared, Some(1));
++        cpu.flush_va(va_other, Some(1));
++        assert!(holds(&cpu, t, va_other), "ASID 2 entry must remain");
++        cpu.state.mmu.ttbr0_el1 = (1 << 48) | 0x1000;
++        cpu.context_changed();
++        assert!(!holds(&cpu, t, va_shared), "inactive ASID 1 va_shared dropped");
++        assert!(!holds(&cpu, t, va_other), "inactive ASID 1 va_other dropped");
++    }
++
++    #[test]
++    fn flush_user_retires_inactive_asid_el0_tlb_entry() {
++        let (mut cpu, ..) = two_page_cpu();
++        let t = tlb_index(0, TlbKind::Load);
++        let va1 = 0x7_0000_1000u64;
++        let va2 = 0x7_0000_2000u64;
++        cpu.state.mmu.ttbr0_el1 = (1 << 48) | 0x1000;
++        cpu.context_changed();
++        put(&mut cpu, t, va1, 12, false);
++        cpu.state.mmu.ttbr0_el1 = (2 << 48) | 0x2000;
++        cpu.context_changed();
++        put(&mut cpu, t, va2, 12, false);
++        cpu.flush_user(1);
++        assert!(holds(&cpu, t, va2), "active ASID 2 stays warm");
++        cpu.state.mmu.ttbr0_el1 = (1 << 48) | 0x1000;
++        cpu.context_changed();
++        assert!(!holds(&cpu, t, va1), "retired ASID 1 gets fresh tlb_key");
++    }
++
++    #[test]
++    fn el0_tlb_context_wraparound_flushes_and_stays_sound() {
++        let (mut cpu, ..) = two_page_cpu();
++        let t = tlb_index(0, TlbKind::Load);
++        let va = 0x7_0000_1000u64;
++        cpu.jc.next_context = CONTEXTS - 1;
++        cpu.state.mmu.ttbr0_el1 = (10 << 48) | 0x1000;
++        cpu.context_changed();
++        assert_eq!(cpu.state.tlb_key >> TLB_CTX_SHIFT, (CONTEXTS - 1) as u64);
++        put(&mut cpu, t, va, 12, false);
++        // Trigger wraparound on the next new context.
++        cpu.state.mmu.ttbr0_el1 = (11 << 48) | 0x2000;
++        cpu.context_changed();
++        assert_eq!(cpu.state.tlb_key >> TLB_CTX_SHIFT, 1);
++        assert!(cpu.state.tlb[t].entries.iter().all(|e| e.tag == TLB_INVALID));
++        assert!(cpu.state.tlb[2].entries.iter().all(|e| e.tag == TLB_INVALID));
++        put(&mut cpu, t, va, 12, false);
++        assert!(holds(&cpu, t, va));
++    }
++
++    #[test]
++    fn el0_tlb_handles_high_va_dc_zva_and_unprivileged_access() {
++        use crate::asm;
++        use crate_core::memory::{HeapRam, RamBlock};
++        const RAM: u64 = 0x4000_0000;
++        let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x10_0000).unwrap());
++        let mem = Arc::new(GuestMemory::new(vec![(RAM, block)]).unwrap());
++        let (va_code, va_data) = (0x10_0000u64, 0x0000_7fff_f020_0000u64);
++        let (pa_code, pa_data) = (RAM + 0x1000, RAM + 0x2000);
++        mem.write_u32(pa_code, 0xf940_0040).unwrap(); // ldr x0, [x2]
++        mem.write_u32(pa_code + 4, 0xd50b_7423).unwrap(); // dc zva, x3
++        mem.write_u32(pa_code + 8, asm::brk(1)).unwrap();
++        mem.write_u64(pa_data, 0xcafe_babe_dead_beef).unwrap();
++        for off in (0..64u64).step_by(8) {
++            mem.write_u64(pa_data + 64 + off, 0xa5a5_a5a5_a5a5_a5a5)
++                .unwrap();
++        }
++
++        let t_code = [RAM + 0x8_0000, RAM + 0x8_1000, RAM + 0x8_2000, RAM + 0x8_3000];
++        let t_data = [RAM + 0x8_0000, RAM + 0x8_4000, RAM + 0x8_5000, RAM + 0x8_6000];
++        let leaf_slot = |t: [u64; 4], va: u64| t[3] + ((va >> 12) & 0x1ff) * 8;
++        let leaf = |pa: u64| pa | 3 | (1 << 10) | (1 << 6) | (1 << 11);
++        for level in 0..3 {
++            let shift = 39 - 9 * level;
++            mem.write_u64(
++                t_code[level] + ((va_code >> shift) & 0x1ff) * 8,
++                t_code[level + 1] | 3,
++            )
++            .unwrap();
++            mem.write_u64(
++                t_data[level] + ((va_data >> shift) & 0x1ff) * 8,
++                t_data[level + 1] | 3,
++            )
++            .unwrap();
++        }
++        mem.write_u64(leaf_slot(t_code, va_code), leaf(pa_code))
++            .unwrap();
++        mem.write_u64(leaf_slot(t_data, va_data), leaf(pa_data))
++            .unwrap();
++
++        let mut cpu = Cpu::new(mem.clone());
++        let mut cache = CodeCache::with_mode(1 << 20, true).unwrap();
++        cpu.state.mmu = MmuRegs {
++            sctlr_el1: 1,
++            ttbr0_el1: t_code[0] | (3 << 48),
++            tcr_el1: 16, // T0SZ = 16, TG0 = 4 KiB
++            ..Default::default()
++        };
++        cpu.context_changed();
++        cpu.state.pstate = 0; // EL0t
++        cpu.state.x[2] = va_data;
++        cpu.state.x[3] = va_data + 64;
++        cpu.state.pc = va_code;
++        assert_eq!(cpu.run(&mut cache), Stop::Brk(1));
++        assert_eq!(cpu.state.x[0], 0xcafe_babe_dead_beef);
++        for off in (0..64u64).step_by(8) {
++            assert_eq!(mem.read_u64(pa_data + 64 + off).unwrap(), 0);
++        }
++        assert!(holds(&cpu, tlb_index(0, TlbKind::Load), va_data));
++        assert!(holds(&cpu, tlb_index(0, TlbKind::Store), va_data));
++
++        // Second run hits both EL0 fast paths (load + DC ZVA) with zero slow_mem calls.
++        for off in (0..64u64).step_by(8) {
++            mem.write_u64(pa_data + 64 + off, 0x5a5a_5a5a_5a5a_5a5a)
++                .unwrap();
++        }
++        let slow = cpu.counters.slow_mem;
++        cpu.state.x[0] = 0;
++        cpu.state.x[2] = va_data;
++        cpu.state.x[3] = va_data + 64;
++        cpu.state.pc = va_code;
++        assert_eq!(cpu.run(&mut cache), Stop::Brk(1));
++        assert_eq!(cpu.state.x[0], 0xcafe_babe_dead_beef);
++        for off in (0..64u64).step_by(8) {
++            assert_eq!(mem.read_u64(pa_data + 64 + off).unwrap(), 0);
++        }
++        assert_eq!(cpu.counters.slow_mem, slow);
++
++        // EL1 unprivileged LDTR/STTR also share the tagged EL0 TLB cleanly.
++        cpu.state.pstate = 0b0101; // EL1h
++        cpu.state.x[1] = va_data;
++        cpu.state.x[4] = 0x1234_5678_9abc_def0;
++        cpu.memory_access(0xf800_0824, 0).unwrap(); // sttr x4, [x1]
++        assert!(holds(&cpu, tlb_index(0, TlbKind::Store), va_data));
++        cpu.state.x[5] = 0;
++        cpu.memory_access(0xf840_0825, 0).unwrap(); // ldtr x5, [x1]
++        assert_eq!(cpu.state.x[5], 0x1234_5678_9abc_def0);
++    }
++
++    #[test]
++    fn ic_ivau_keeps_unrelated_jump_cache_entries() {
++        use crate_core::memory::{HeapRam, RamBlock};
++        let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x20_0000).unwrap());
++        let mem = Arc::new(GuestMemory::new(vec![(0x4000_0000, block)]).unwrap());
++        let mut cpu = Cpu::new(mem);
++        let region = JitRegion::new_dual(1 << 20).unwrap();
++        let mut cache = CodeCache::with_region(region, 0x1000, true);
++        let (pa1, pa2) = (0x4000_1000u64, 0x4000_2000u64);
++        let ret_word = [0xd65f_03c0u32]; // RET
++        cpu.mem.write(pa1, &ret_word[0].to_le_bytes()).unwrap();
++        cpu.mem.write(pa2, &ret_word[0].to_le_bytes()).unwrap();
++        cpu.state.pstate = 0b0101;
++        cpu.bind_cache(&cache);
++        cpu.state.pc = pa1;
++        let _ = cpu.next_block(&mut cache, None);
++        cpu.state.pc = pa2;
++        let _ = cpu.next_block(&mut cache, None);
++        for _ in 0..Filled::MAX {
++            cpu.state.pc = pa1;
++            cpu.next_block(&mut cache, None);
++            cpu.state.pc = pa2;
++            cpu.next_block(&mut cache, None);
++        }
++        assert_eq!(cpu.jc.filled[1].idx.len(), 2);
++        assert!(!cpu.jc.filled[1].overflowed());
++        let i1 = JcEntry::index(pa1);
++        let i2 = JcEntry::index(pa2);
++        assert_ne!(i1, i2);
++        assert_eq!(cpu.state.jc[1].entries[i1].tag, pa1);
++        assert_eq!(cpu.state.jc[1].entries[i2].tag, pa2);
++        cpu.apply(Remote::CodePage(pa1), &mut cache);
++        assert_eq!(cpu.state.jc[1].entries[i1].tag, 0);
++        assert_eq!(cpu.state.jc[1].entries[i2].tag, pa2);
++    }
++
+     #[test]
+     fn misaligned_store_crossing_a_page_writes_both_frames() {
+         let (mut cpu, va, pa_a, pa_b) = two_page_cpu();
+@@ -3185,4 +3840,116 @@ mod tests {
+         cpu.flush_va(va + 0x123, None);
+         assert_eq!(cpu.state.tlb[0].entries[i].tag, TLB_INVALID);
+     }
++
++    #[test]
++    fn pan_dirty_flag_and_inline_enable_semantics() {
++        let (mut cpu, va, pa_a, _) = two_page_cpu();
++        // Make `va` EL0-accessible (AP[1] = 1, bit 6).
++        let l3 = 0x4000_0000 + 0x10_3000;
++        cpu.mem
++            .write_u64(
++                l3 + ((va >> 12) & 0x1ff) * 8,
++                pa_a | 3 | (1 << 10) | (1 << 6),
++            )
++            .unwrap();
++        cpu.mem.write_u64(pa_a, 0xdead_beef).unwrap();
++        cpu.state.x[1] = va;
++        // PAN=0: EL1 read succeeds, fills EL1 TLB and marks el0_in_el1_dirty.
++        cpu.state.pstate &= !PSTATE_PAN;
++        assert_eq!(cpu.state.el0_in_el1_dirty, 0);
++        cpu.memory_access(0xf940_0025, 0).unwrap();
++        assert_eq!(cpu.state.x[5], 0xdead_beef);
++        assert_eq!(cpu.state.el0_in_el1_dirty, 1);
++        let i = TlbEntry::index(0, va);
++        assert_eq!(cpu.state.tlb[0].entries[i].tag, va >> 12);
++
++        // Simulate inline MSR PAN, #1 having already set PSTATE_PAN before exiting on dirty flag.
++        cpu.state.pstate |= PSTATE_PAN;
++        cpu.set_pan(true);
++        assert_eq!(cpu.state.el0_in_el1_dirty, 0);
++        assert_eq!(cpu.state.tlb[0].entries[i].tag, TLB_INVALID);
++        assert!(cpu.memory_access(0xf940_0025, 0).is_err());
++
++        // Unprivileged load (LDTR x5, [x1, #0]) fills EL0 TLB, NOT EL1 dirty flag.
++        cpu.state.pstate &= !PSTATE_PAN;
++        cpu.memory_access(0xf840_0825, 0).unwrap();
++        assert_eq!(cpu.state.el0_in_el1_dirty, 0);
++        cpu.set_pan(true);
++        assert_eq!(cpu.state.pstate & PSTATE_PAN, PSTATE_PAN);
++    }
++
++    #[test]
++    fn ssbs_and_csv2_3_feature_registers() {
++        struct NoIrq;
++        impl crate_core::cpu::CpuInterrupts for NoIrq {
++            fn irq_pending(&self, _cpu: usize) -> bool {
++                false
++            }
++            fn fiq_pending(&self, _cpu: usize) -> bool {
++                false
++            }
++            fn read_sysreg(&self, _cpu: usize, _reg: SysReg) -> Option<u64> {
++                None
++            }
++            fn write_sysreg(&self, _cpu: usize, _reg: SysReg, _value: u64) -> bool {
++                false
++            }
++            fn set_waker(&self, _waker: Arc<dyn crate_core::cpu::CpuWaker>) {}
++        }
++        impl crate_core::irq::InterruptController for NoIrq {
++            fn set_spi(&self, _spi: u32, _level: bool) {}
++            fn set_ppi(&self, _cpu: usize, _ppi: u32, _level: bool) {}
++        }
++        let (mut cpu, _, _, _) = two_page_cpu();
++        let irq = Arc::new(NoIrq);
++        let board = Board {
++            memory: cpu.mem.clone(),
++            mmio: crate_core::bus::MmioBus::new(),
++            interrupts: irq.clone(),
++            lines: irq,
++            mpidrs: vec![0x8000_0000],
++            boot: crate_core::board::BootState { pc: 0, x: [0; 4] },
++            vtimer_ppi: 11,
++            ptimer_ppi: 14,
++            psci: crate_core::psci::Psci::new(
++                vec![0x8000_0000],
++                Arc::new(crate_core::run::RunControl::new()),
++            ),
++            run: Arc::new(crate_core::run::RunControl::new()),
++        };
++        assert_eq!(
++            (cpu.read_sysreg(&board, sr::ID_AA64PFR0_EL1).unwrap() >> 56) & 0xf,
++            3
++        );
++        assert_eq!(
++            (cpu.read_sysreg(&board, sr::ID_AA64PFR1_EL1).unwrap() >> 4) & 0xf,
++            2
++        );
++
++        // MSR SSBS, #1 immediate (op1=3, CRn=4, CRm=1, op2=1): 0xd503_413f.
++        let mut cache = CodeCache::new(1 << 20).unwrap();
++        cpu.handle_system_word(0xd503_413f, &mut cache);
++        assert_eq!(cpu.read_sysreg(&board, sr::SSBS), Some(PSTATE_SSBS));
++        // MSR SSBS, #0 immediate: 0xd503_403f.
++        cpu.handle_system_word(0xd503_403f, &mut cache);
++        assert_eq!(cpu.read_sysreg(&board, sr::SSBS), Some(0));
++
++        // Sysreg write/read at EL0 and EL1, plus SPSR save/restore and DSSBS.
++        cpu.set_el(0);
++        assert!(cpu.write_sysreg(&board, sr::SSBS, PSTATE_SSBS));
++        assert_eq!(cpu.read_sysreg(&board, sr::SSBS), Some(PSTATE_SSBS));
++        cpu.state.mmu.sctlr_el1 &= !SCTLR_DSSBS;
++        cpu.take_exception_kind(ExcKind::Sync, None, None, 0x1000);
++        assert_eq!(cpu.state.banked.spsr_el1 & PSTATE_SSBS, PSTATE_SSBS);
++        assert_eq!(cpu.state.pstate & PSTATE_SSBS, 0);
++        cpu.eret();
++        assert_eq!(cpu.state.pstate & PSTATE_SSBS, PSTATE_SSBS);
++
++        cpu.state.mmu.sctlr_el1 |= SCTLR_DSSBS;
++        cpu.write_sysreg(&board, sr::SSBS, 0);
++        cpu.take_exception_kind(ExcKind::Sync, None, None, 0x1000);
++        assert_eq!(cpu.state.pstate & PSTATE_SSBS, PSTATE_SSBS);
++        cpu.eret();
++        assert_eq!(cpu.state.pstate & PSTATE_SSBS, 0);
++    }
+ }
+diff --git a/crates/crate-jit/src/cache.rs b/crates/crate-jit/src/cache.rs
+index 0ed9b76..e86426b 100644
+--- a/crates/crate-jit/src/cache.rs
++++ b/crates/crate-jit/src/cache.rs
+@@ -91,7 +91,7 @@ pub struct CodeCache {
+     /// way of the code that runs and within reach of its branches.
+     cold: usize,
+     /// Every live block, by key, to the offset of its entry.
+-    blocks: FastMap<BlockKey, usize>,
++    blocks: FastMap<BlockKey, u32>,
+     /// The keys of the live blocks translated from each physical page.
+     pages: FastMap<u64, Vec<BlockKey>>,
+     stubs: Stubs,
+@@ -107,12 +107,12 @@ pub struct CodeCache {
+     spare: translate::Spare,
+     /// The offsets of the literals of guarded chains patched since their keys
+     /// were last forgotten.
+-    guarded: Vec<usize>,
++    guarded: Vec<u32>,
+     /// The physical page (`pa >> 12`) of the block at each entry offset, and
+     /// the literals of the guarded chains patched into each page, so dropping
+     /// a page's code makes exactly the guards of chains into it fail.
+-    entry_pages: FastMap<usize, u64>,
+-    into: FastMap<u64, Vec<usize>>,
++    entry_pages: FastMap<u32, u64>,
++    into: FastMap<u64, Vec<u32>>,
+     /// The ranges of code written since the instruction cache was last made
+     /// to see them (`sync`), as (offset, length).
+     dirty: Vec<(usize, usize)>,
+@@ -208,7 +208,7 @@ impl CodeCache {
+ 
+     /// The entry of a cached block.
+     pub fn lookup(&self, key: &BlockKey) -> Option<u64> {
+-        self.blocks.get(key).map(|&off| self.exec(off))
++        self.blocks.get(key).map(|&off| self.exec(off as usize))
+     }
+ 
+     /// Translates the block for `key`, at guest `pc`, from `words` (the guest
+@@ -307,10 +307,11 @@ impl CodeCache {
+             });
+             let keys = self.pages.entry(key.pa >> 12).or_default();
+             for (k, at) in std::iter::once((key, 0)).chain(entries) {
+-                if self.blocks.insert(k, off + at).is_none() {
++                let entry_off = (off + at) as u32;
++                if self.blocks.insert(k, entry_off).is_none() {
+                     keys.push(k);
+                 }
+-                self.entry_pages.insert(off + at, key.pa >> 12);
++                self.entry_pages.insert(entry_off, key.pa >> 12);
+             }
+         }
+         self.spare = block.into_spare();
+@@ -362,7 +363,7 @@ impl CodeCache {
+         {
+             return;
+         }
+-        let Some(&page) = self.entry_pages.get(&((entry - base) as usize)) else {
++        let Some(&page) = self.entry_pages.get(&((entry - base) as u32)) else {
+             return;
+         };
+         let at = (site - base) as usize;
+@@ -379,10 +380,10 @@ impl CodeCache {
+             self.dirty.push((at, 4));
+         }
+         if old == translate::NEVER_KEY {
+-            self.guarded.push(off);
++            self.guarded.push(off as u32);
+         }
+         if old == translate::NEVER_KEY || !same {
+-            self.into.entry(page).or_default().push(off);
++            self.into.entry(page).or_default().push(off as u32);
+         }
+     }
+ 
+@@ -394,11 +395,11 @@ impl CodeCache {
+     }
+ 
+     /// Makes the guards of the chains with these literals fail.
+-    fn forget(&mut self, literals: &[usize]) {
++    fn forget(&mut self, literals: &[u32]) {
+         let never = translate::NEVER_KEY;
+         let mut w = self.region.writer();
+         for &off in literals {
+-            w.write_words(off, &[never as u32, (never >> 32) as u32]);
++            w.write_words(off as usize, &[never as u32, (never >> 32) as u32]);
+         }
+     }
+ 
+@@ -439,14 +440,15 @@ impl CodeCache {
+     pub fn reset(&mut self) {
+         self.cursor = 0;
+         self.cold = self.segment;
+-        self.blocks.clear();
+-        self.pages.clear();
+-        self.guarded.clear();
+-        self.entry_pages.clear();
+-        self.into.clear();
++        self.blocks = FastMap::default();
++        self.pages = FastMap::default();
++        self.guarded = Vec::new();
++        self.entry_pages = FastMap::default();
++        self.into = FastMap::default();
+         // What was written before is gone; the stubs written next are dirty.
+-        self.dirty.clear();
++        self.dirty = Vec::new();
+         self.epoch += 1;
++        crate_host::ram::release_allocator_memory();
+         self.emit_stubs();
+     }
+ 
+diff --git a/crates/crate-jit/src/mem.rs b/crates/crate-jit/src/mem.rs
+index 3e8d492..78074c4 100644
+--- a/crates/crate-jit/src/mem.rs
++++ b/crates/crate-jit/src/mem.rs
+@@ -344,44 +344,173 @@ impl Cpu {
+                 // Both halves are translated before either is done, so a
+                 // fault on the second leaves the registers as they were.
+                 let n = 1u64 << m.size;
+-                let second = addr.wrapping_add(n);
+                 let acc = if m.load { Access::Read } else { Access::Write };
+-                self.state.exception_far = addr;
+-                mmu::translate_cached(&self.mem, &regs, acc_el, addr, acc, &mut self.walk)?;
+-                self.state.exception_far = second;
+-                mmu::translate_cached(&self.mem, &regs, acc_el, second, acc, &mut self.walk)?;
+-                if m.load {
+-                    let a = self.load(addr, n, acc_el, &regs)?;
+-                    let b = self.load(second, n, acc_el, &regs)?;
+-                    self.xwrite_z(m.rt, extend_loaded(m, a));
+-                    self.xwrite_z(m.rt2, extend_loaded(m, b));
++                let pan = self.pan_active(acc_el);
++                if !crosses_page(addr, 2 * n, TLB_SHIFT) {
++                    self.state.exception_far = addr;
++                    let t = mmu::translate_cached_with_pan(
++                        &self.mem,
++                        &regs,
++                        acc_el,
++                        addr,
++                        acc,
++                        pan,
++                        &mut self.walk,
++                    )?;
++                    if let Ok(ptr) = self.mem.cpu_range(t.pa, 2 * n) {
++                        let kind = if !m.load || t.writable {
++                            TlbKind::Store
++                        } else {
++                            TlbKind::Load
++                        };
++                        self.tlb_fill(acc_el, kind, addr, &t);
++                        if m.load {
++                            // SAFETY: `cpu_range` checked the full `2 * n` span.
++                            let (a, b) =
++                                unsafe { (read_host(ptr, n), read_host(ptr.add(n as usize), n)) };
++                            self.xwrite_z(m.rt, extend_loaded(m, a));
++                            self.xwrite_z(m.rt2, extend_loaded(m, b));
++                        } else {
++                            let (a, b) = (self.xread_z(m.rt), self.xread_z(m.rt2));
++                            // SAFETY: `cpu_range` checked the full `2 * n` span.
++                            unsafe {
++                                write_host(ptr, n, a);
++                                write_host(ptr.add(n as usize), n, b);
++                            }
++                        }
++                    } else {
++                        let second = addr.wrapping_add(n);
++                        if m.load {
++                            let a = self.load(addr, n, acc_el, &regs)?;
++                            let b = self.load(second, n, acc_el, &regs)?;
++                            self.xwrite_z(m.rt, extend_loaded(m, a));
++                            self.xwrite_z(m.rt2, extend_loaded(m, b));
++                        } else {
++                            let (a, b) = (self.xread_z(m.rt), self.xread_z(m.rt2));
++                            self.store(addr, n, a, acc_el, &regs)?;
++                            self.store(second, n, b, acc_el, &regs)?;
++                        }
++                    }
+                 } else {
+-                    let (a, b) = (self.xread_z(m.rt), self.xread_z(m.rt2));
+-                    self.store(addr, n, a, acc_el, &regs)?;
+-                    self.store(second, n, b, acc_el, &regs)?;
++                    let second = addr.wrapping_add(n);
++                    self.state.exception_far = addr;
++                    mmu::translate_cached_with_pan(
++                        &self.mem,
++                        &regs,
++                        acc_el,
++                        addr,
++                        acc,
++                        pan,
++                        &mut self.walk,
++                    )?;
++                    self.state.exception_far = second;
++                    mmu::translate_cached_with_pan(
++                        &self.mem,
++                        &regs,
++                        acc_el,
++                        second,
++                        acc,
++                        pan,
++                        &mut self.walk,
++                    )?;
++                    if m.load {
++                        let a = self.load(addr, n, acc_el, &regs)?;
++                        let b = self.load(second, n, acc_el, &regs)?;
++                        self.xwrite_z(m.rt, extend_loaded(m, a));
++                        self.xwrite_z(m.rt2, extend_loaded(m, b));
++                    } else {
++                        let (a, b) = (self.xread_z(m.rt), self.xread_z(m.rt2));
++                        self.store(addr, n, a, acc_el, &regs)?;
++                        self.store(second, n, b, acc_el, &regs)?;
++                    }
+                 }
+             }
+             MemKind::Vec | MemKind::VecPair => {
+                 let bytes = 1usize << m.size;
+                 let count = if m.kind == MemKind::VecPair { 2 } else { 1 };
+                 let total = bytes * count;
+-                let mut buf = [0u8; 32];
+-                if m.load {
+-                    self.gather(addr, &mut buf[..total], acc_el, &regs)?;
+-                    for (i, rt) in [m.rt, m.rt2].into_iter().take(count).enumerate() {
+-                        // The upper lanes past `bytes` read as zero.
+-                        let mut reg = [0u8; 16];
+-                        reg[..bytes].copy_from_slice(&buf[i * bytes..(i + 1) * bytes]);
+-                        self.state.v[rt as usize] = reg;
++                if !crosses_page(addr, total as u64, TLB_SHIFT) {
++                    let acc = if m.load { Access::Read } else { Access::Write };
++                    let pan = self.pan_active(acc_el);
++                    self.state.exception_far = addr;
++                    let t = mmu::translate_cached_with_pan(
++                        &self.mem,
++                        &regs,
++                        acc_el,
++                        addr,
++                        acc,
++                        pan,
++                        &mut self.walk,
++                    )?;
++                    if let Ok(ptr) = self.mem.cpu_range(t.pa, total as u64) {
++                        let kind = if !m.load || t.writable {
++                            TlbKind::Store
++                        } else {
++                            TlbKind::Load
++                        };
++                        self.tlb_fill(acc_el, kind, addr, &t);
++                        if m.load {
++                            for (i, rt) in [m.rt, m.rt2].into_iter().take(count).enumerate() {
++                                // The upper lanes past `bytes` read as zero.
++                                let mut reg = [0u8; 16];
++                                // SAFETY: `cpu_range` checked the full `total` span.
++                                unsafe {
++                                    std::ptr::copy_nonoverlapping(
++                                        ptr.add(i * bytes),
++                                        reg.as_mut_ptr(),
++                                        bytes,
++                                    );
++                                }
++                                self.state.v[rt as usize] = reg;
++                            }
++                        } else {
++                            for (i, rt) in [m.rt, m.rt2].into_iter().take(count).enumerate() {
++                                // SAFETY: `cpu_range` checked the full `total` span.
++                                unsafe {
++                                    std::ptr::copy_nonoverlapping(
++                                        self.state.v[rt as usize].as_ptr(),
++                                        ptr.add(i * bytes),
++                                        bytes,
++                                    );
++                                }
++                            }
++                        }
++                    } else {
++                        let mut buf = [0u8; 32];
++                        if m.load {
++                            self.gather(addr, &mut buf[..total], acc_el, &regs)?;
++                            for (i, rt) in [m.rt, m.rt2].into_iter().take(count).enumerate() {
++                                let mut reg = [0u8; 16];
++                                reg[..bytes].copy_from_slice(&buf[i * bytes..(i + 1) * bytes]);
++                                self.state.v[rt as usize] = reg;
++                            }
++                        } else {
++                            for (i, rt) in [m.rt, m.rt2].into_iter().take(count).enumerate() {
++                                buf[i * bytes..(i + 1) * bytes]
++                                    .copy_from_slice(&self.state.v[rt as usize][..bytes]);
++                            }
++                            self.scatter(addr, &buf[..total], acc_el, &regs)?;
++                        }
+                     }
+                 } else {
+-                    for (i, rt) in [m.rt, m.rt2].into_iter().take(count).enumerate() {
+-                        buf[i * bytes..(i + 1) * bytes]
+-                            .copy_from_slice(&self.state.v[rt as usize][..bytes]);
++                    let mut buf = [0u8; 32];
++                    if m.load {
++                        self.gather(addr, &mut buf[..total], acc_el, &regs)?;
++                        for (i, rt) in [m.rt, m.rt2].into_iter().take(count).enumerate() {
++                            // The upper lanes past `bytes` read as zero.
++                            let mut reg = [0u8; 16];
++                            reg[..bytes].copy_from_slice(&buf[i * bytes..(i + 1) * bytes]);
++                            self.state.v[rt as usize] = reg;
++                        }
++                    } else {
++                        for (i, rt) in [m.rt, m.rt2].into_iter().take(count).enumerate() {
++                            buf[i * bytes..(i + 1) * bytes]
++                                .copy_from_slice(&self.state.v[rt as usize][..bytes]);
++                        }
++                        self.scatter(addr, &buf[..total], acc_el, &regs)?;
+                     }
+-                    self.scatter(addr, &buf[..total], acc_el, &regs)?;
++                    self.fill_after(addr, total as u64, acc_el, &regs, !m.load);
+                 }
+-                self.fill_after(addr, total as u64, acc_el, &regs, !m.load);
+             }
+             MemKind::VecStruct => {
+                 self.vec_struct(m, addr, acc_el, &regs)?;
+@@ -412,7 +541,16 @@ impl Cpu {
+     /// A plain load of `n` bytes (1 to 8) at guest `addr`.
+     fn load(&mut self, addr: u64, n: u64, el: u32, regs: &MmuRegs) -> Result<u64, mmu::Fault> {
+         self.state.exception_far = addr;
+-        let t = mmu::translate_cached(&self.mem, regs, el, addr, Access::Read, &mut self.walk)?;
++        let pan = self.pan_active(el);
++        let t = mmu::translate_cached_with_pan(
++            &self.mem,
++            regs,
++            el,
++            addr,
++            Access::Read,
++            pan,
++            &mut self.walk,
++        )?;
+         if crosses_page(addr, n, TLB_SHIFT) {
+             self.counters.slow_cross += 1;
+             let mut buf = [0u8; 8];
+@@ -444,7 +582,16 @@ impl Cpu {
+         regs: &MmuRegs,
+     ) -> Result<(), mmu::Fault> {
+         self.state.exception_far = addr;
+-        let t = mmu::translate_cached(&self.mem, regs, el, addr, Access::Write, &mut self.walk)?;
++        let pan = self.pan_active(el);
++        let t = mmu::translate_cached_with_pan(
++            &self.mem,
++            regs,
++            el,
++            addr,
++            Access::Write,
++            pan,
++            &mut self.walk,
++        )?;
+         if crosses_page(addr, n, TLB_SHIFT) {
+             self.counters.slow_cross += 1;
+             return self.scatter(addr, &value.to_le_bytes()[..n as usize], el, regs);
+@@ -463,10 +610,38 @@ impl Cpu {
+     /// a read is zero and a write is ignored, as on hvf, which runs the same
+     /// machine. Without a board (the bare test runner) it is an external
+     /// abort.
++    fn with_mmio<R>(&mut self, f: impl FnOnce(&crate_core::board::Board) -> R) -> Option<R> {
++        let board_ptr: *const crate_core::board::Board = self.board_opt()?;
++        let smp_ptr = self.smp().map(|s| s as *const crate::smp::Smp);
++        let cpu = self.cpu_id();
++        // SAFETY: `board` and `smp` outlive this CPU's run and are shared
++        // across threads. Leaving the guest generation around MMIO lets other
++        // CPUs' TLB shootdowns proceed without waiting on device I/O.
++        unsafe {
++            if let Some(smp) = smp_ptr {
++                (*smp).leave(cpu);
++            }
++            let out = f(&*board_ptr);
++            if let Some(smp) = smp_ptr {
++                let smp = &*smp;
++                loop {
++                    for op in smp.take_tlb(cpu) {
++                        self.counters.remote += 1;
++                        self.apply_tlb(op);
++                    }
++                    if smp.enter_tlb(cpu) {
++                        break;
++                    }
++                }
++            }
++            Some(out)
++        }
++    }
++
+     fn read_device(&mut self, pa: u64, n: u64, write: bool) -> Result<u64, mmu::Fault> {
+         self.counters.slow_device += 1;
+-        match self.board_opt() {
+-            Some(board) => Ok(board.mmio.read(pa, n as u8).unwrap_or_else(|| {
++        match self.with_mmio(|board| board.mmio.read(pa, n as u8)) {
++            Some(value) => Ok(value.unwrap_or_else(|| {
+                 crate_core::debug!("reads of {pa:#x}, where nothing is, read as zero");
+                 0
+             })),
+@@ -476,9 +651,9 @@ impl Cpu {
+ 
+     fn write_device(&mut self, pa: u64, n: u64, value: u64) -> Result<(), mmu::Fault> {
+         self.counters.slow_device += 1;
+-        match self.board_opt() {
+-            Some(board) => {
+-                if !board.mmio.write(pa, n as u8, value) {
++        match self.with_mmio(|board| board.mmio.write(pa, n as u8, value)) {
++            Some(handled) => {
++                if !handled {
+                     crate_core::debug!("writes to {pa:#x}, where nothing is, ignored");
+                 }
+                 Ok(())
+@@ -498,10 +673,19 @@ impl Cpu {
+         regs: &MmuRegs,
+     ) -> Result<(), mmu::Fault> {
+         let mut done = 0usize;
++        let pan = self.pan_active(el);
+         while done < buf.len() {
+             let va = addr.wrapping_add(done as u64);
+             self.state.exception_far = va;
+-            let t = mmu::translate_cached(&self.mem, regs, el, va, Access::Read, &mut self.walk)?;
++            let t = mmu::translate_cached_with_pan(
++                &self.mem,
++                regs,
++                el,
++                va,
++                Access::Read,
++                pan,
++                &mut self.walk,
++            )?;
+             let page = 1u64 << TLB_SHIFT;
+             let chunk = ((page - (va & (page - 1))) as usize).min(buf.len() - done);
+             if let Ok(src) = self.mem.cpu_range(t.pa, chunk as u64) {
+@@ -530,16 +714,33 @@ impl Cpu {
+         // later page leaves memory unchanged.
+         let mut done = 0usize;
+         let page = 1u64 << TLB_SHIFT;
++        let pan = self.pan_active(el);
+         while done < bytes.len() {
+             let va = addr.wrapping_add(done as u64);
+             self.state.exception_far = va;
+-            mmu::translate_cached(&self.mem, regs, el, va, Access::Write, &mut self.walk)?;
++            mmu::translate_cached_with_pan(
++                &self.mem,
++                regs,
++                el,
++                va,
++                Access::Write,
++                pan,
++                &mut self.walk,
++            )?;
+             done += ((page - (va & (page - 1))) as usize).min(bytes.len() - done);
+         }
+         let mut done = 0usize;
+         while done < bytes.len() {
+             let va = addr.wrapping_add(done as u64);
+-            let t = mmu::translate_cached(&self.mem, regs, el, va, Access::Write, &mut self.walk)?;
++            let t = mmu::translate_cached_with_pan(
++                &self.mem,
++                regs,
++                el,
++                va,
++                Access::Write,
++                pan,
++                &mut self.walk,
++            )?;
+             let chunk = ((page - (va & (page - 1))) as usize).min(bytes.len() - done);
+             if let Ok(dst) = self.mem.cpu_range(t.pa, chunk as u64) {
+                 // SAFETY: cpu_range checked the span.
+@@ -678,7 +879,9 @@ impl Cpu {
+         write: bool,
+     ) -> Result<(), mmu::Fault> {
+         let acc = if write { Access::Write } else { Access::Read };
+-        let t = mmu::translate_cached(&self.mem, regs, el, addr, acc, &mut self.walk)?;
++        let pan = self.pan_active(el);
++        let t =
++            mmu::translate_cached_with_pan(&self.mem, regs, el, addr, acc, pan, &mut self.walk)?;
+         let n = m.total as u64;
+         let ram = self.mem.cpu_range(t.pa, n).ok();
+         if ram.is_some() {
+@@ -859,7 +1062,15 @@ impl Cpu {
+             self.watchpoint(va, 64, true)?;
+         }
+         self.state.exception_far = va;
+-        let t = mmu::translate_cached(&self.mem, &regs, el, va, Access::Write, &mut self.walk)?;
++        let t = mmu::translate_cached_with_pan(
++            &self.mem,
++            &regs,
++            el,
++            va,
++            Access::Write,
++            self.pan_active(el),
++            &mut self.walk,
++        )?;
+         if let Ok(dst) = self.mem.cpu_range(t.pa, 64) {
+             // SAFETY: cpu_range checked the span.
+             unsafe { std::ptr::write_bytes(dst, 0, 64) };
+@@ -879,7 +1090,15 @@ impl Cpu {
+             return;
+         }
+         let acc = if write { Access::Write } else { Access::Read };
+-        if let Ok(t) = mmu::translate_cached(&self.mem, regs, el, addr, acc, &mut self.walk) {
++        if let Ok(t) = mmu::translate_cached_with_pan(
++            &self.mem,
++            regs,
++            el,
++            addr,
++            acc,
++            self.pan_active(el),
++            &mut self.walk,
++        ) {
+             let kind = if write { TlbKind::Store } else { TlbKind::Load };
+             self.tlb_fill(el, kind, addr, &t);
+         }
+@@ -908,11 +1127,14 @@ impl Cpu {
+             for &k in kinds {
+                 let ti = tlb_index(el, k);
+                 let i = TlbEntry::index(ti, piece_va);
+-                self.state.tlb[ti].entries[i] = TlbEntry {
+-                    tag: TlbEntry::tag_for(piece_va),
+-                    delta,
+-                };
+-                self.tlbs.filled(ti, i, piece_va, t.size_shift, t.global);
++                let tag = TlbEntry::tag_for(piece_va)
++                    | if el == 0 { self.state.tlb_key } else { 0 };
++                self.state.tlb[ti].entries[i] = TlbEntry { tag, delta };
++                self.tlbs
++                    .filled(ti, i, piece_va, t.size_shift, t.global, t.el0);
++                if ti < 2 && t.el0 {
++                    self.state.el0_in_el1_dirty = 1;
++                }
+             }
+         }
+     }
+diff --git a/crates/crate-jit/src/mmu.rs b/crates/crate-jit/src/mmu.rs
+index e860f62..a574bd5 100644
+--- a/crates/crate-jit/src/mmu.rs
++++ b/crates/crate-jit/src/mmu.rs
+@@ -61,6 +61,8 @@ pub struct Translation {
+     pub size_shift: u32,
+     /// The mapping is global (nG clear): it does not belong to one ASID.
+     pub global: bool,
++    /// The mapping grants EL0 access (AP[1] == 1); EL1 data access faults while PAN is active.
++    pub el0: bool,
+ }
+ 
+ const SCTLR_M: u64 = 1 << 0;
+@@ -154,16 +156,20 @@ const CACHED_LEVEL: i32 = 2;
+ /// entries, so emptying this along with the software TLBs keeps it right.
+ /// It holds no permissions of its own: the walk checks them at the leaf.
+ pub struct WalkCache {
++    // The smallest L2 region is 2 MiB, leaving at least 21 free
++    // high bits in the region number, even for upper-half addresses.
++    epoch: u64,
+     tags: [u64; WALK_ENTRIES],
+     descs: [u64; WALK_ENTRIES],
+ }
+ 
+-const WALK_ENTRIES: usize = 64;
++const WALK_ENTRIES: usize = 128;
+ 
+ impl Default for WalkCache {
+     fn default() -> Self {
+         WalkCache {
+-            tags: [u64::MAX; WALK_ENTRIES],
++            epoch: 1 << 43,
++            tags: [0; WALK_ENTRIES],
+             descs: [0; WALK_ENTRIES],
+         }
+     }
+@@ -172,17 +178,21 @@ impl Default for WalkCache {
+ impl WalkCache {
+     /// Forgets every descriptor.
+     pub fn clear(&mut self) {
+-        self.tags.fill(u64::MAX);
++        self.epoch = self.epoch.wrapping_add(1 << 43);
++        if self.epoch == 0 {
++            self.tags.fill(0);
++            self.epoch = 1 << 43;
++        }
+     }
+ 
+     fn get(&self, region: u64) -> Option<u64> {
+         let i = region as usize % WALK_ENTRIES;
+-        (self.tags[i] == region).then(|| self.descs[i])
++        (self.tags[i] == (region | self.epoch)).then(|| self.descs[i])
+     }
+ 
+     fn insert(&mut self, region: u64, desc: u64) {
+         let i = region as usize % WALK_ENTRIES;
+-        self.tags[i] = region;
++        self.tags[i] = region | self.epoch;
+         self.descs[i] = desc;
+     }
+ }
+@@ -195,7 +205,19 @@ pub fn translate(
+     va: u64,
+     access: Access,
+ ) -> Result<Translation, Fault> {
+-    walk(mem, regs, el, va, access, None)
++    walk(mem, regs, el, va, access, false, None)
++}
++
++/// Translates guest virtual `va` with explicit `PSTATE.PAN` state.
++pub fn translate_with_pan(
++    mem: &GuestMemory,
++    regs: &MmuRegs,
++    el: u32,
++    va: u64,
++    access: Access,
++    pan: bool,
++) -> Result<Translation, Fault> {
++    walk(mem, regs, el, va, access, pan, None)
+ }
+ 
+ /// `translate`, starting from `cache` where it can and filling it.
+@@ -207,7 +229,20 @@ pub fn translate_cached(
+     access: Access,
+     cache: &mut WalkCache,
+ ) -> Result<Translation, Fault> {
+-    walk(mem, regs, el, va, access, Some(cache))
++    walk(mem, regs, el, va, access, false, Some(cache))
++}
++
++/// `translate_cached` with explicit `PSTATE.PAN` state for data accesses.
++pub fn translate_cached_with_pan(
++    mem: &GuestMemory,
++    regs: &MmuRegs,
++    el: u32,
++    va: u64,
++    access: Access,
++    pan: bool,
++    cache: &mut WalkCache,
++) -> Result<Translation, Fault> {
++    walk(mem, regs, el, va, access, pan, Some(cache))
+ }
+ 
+ fn walk(
+@@ -216,6 +251,7 @@ fn walk(
+     el: u32,
+     va: u64,
+     access: Access,
++    pan: bool,
+     mut cache: Option<&mut WalkCache>,
+ ) -> Result<Translation, Fault> {
+     let write = access == Access::Write;
+@@ -227,6 +263,7 @@ fn walk(
+             page_shift: ttbr0_page_shift(regs),
+             size_shift: 64,
+             global: true,
++            el0: false,
+         });
+     }
+ 
+@@ -285,7 +322,7 @@ fn walk(
+                 let desc = mem
+                     .read_u64(entry_addr)
+                     .map_err(|_| Fault::at(Fault::ADDRESS_SIZE, level, write))?;
+-                if level == CACHED_LEVEL && desc & 1 != 0 {
++                if level == CACHED_LEVEL && desc & 3 == 3 {
+                     if let Some(c) = cache.as_mut() {
+                         c.insert(region, desc);
+                     }
+@@ -324,7 +361,8 @@ fn walk(
+         let pxn = desc & (1 << 53) != 0;
+         let uxn = desc & (1 << 54) != 0;
+         let el0_write = ap == 0b01;
+-        let (read_ok, write_ok, exec_ok) = permissions(el, ap, pxn, uxn, el0_write, regs.sctlr_el1);
++        let (read_ok, write_ok, exec_ok) =
++            permissions(el, ap, pxn, uxn, el0_write, regs.sctlr_el1, pan);
+ 
+         let ok = match access {
+             Access::Read => read_ok,
+@@ -340,6 +378,7 @@ fn walk(
+             page_shift,
+             size_shift: bottom,
+             global: desc & (1 << 11) == 0,
++            el0: ap & 1 != 0,
+         });
+     }
+ }
+@@ -347,6 +386,8 @@ fn walk(
+ /// Read/write/execute permission at the current EL from AP and the execute-
+ /// never bits. The architecture forces no execute on a region writable at EL0
+ /// when seen from EL1, and SCTLR.WXN turns any writable region execute-never.
++/// `FEAT_PAN` blocks EL1 data reads and writes to EL0-accessible mappings
++/// without altering instruction fetch or WXN checks (Arm DDI 0487, D8.4.4).
+ fn permissions(
+     el: u32,
+     ap: u32,
+@@ -354,13 +395,14 @@ fn permissions(
+     uxn: bool,
+     el0_write: bool,
+     sctlr: u64,
++    pan: bool,
+ ) -> (bool, bool, bool) {
+     // AP[2:1]: bit1 (value 0b01/0b11) grants EL0; bit2 (0b10/0b11) is read-only.
+     let el0 = ap & 1 != 0;
+     let read_only = ap & 2 != 0;
+     let wxn = sctlr & (1 << 19) != 0;
+ 
+-    let (read, write) = if el == 0 {
++    let (mut read, mut write) = if el == 0 {
+         if el0 {
+             (true, !read_only)
+         } else {
+@@ -377,6 +419,10 @@ fn permissions(
+         pxn || el0_write // EL0-writable is privileged-execute-never
+     };
+     let exec = !xn && read && !(wxn && write);
++    if el == 1 && pan && el0 {
++        read = false;
++        write = false;
++    }
+     (read, write, exec)
+ }
+ 
+@@ -497,6 +543,21 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn walk_cache_epoch_wrap_invalidates_both_halves() {
++        let mut cache = WalkCache::default();
++        let high = u64::MAX >> 21;
++        cache.insert(0, 3);
++        cache.insert(high, 7);
++        assert_eq!(cache.get(high), Some(7));
++        cache.clear();
++        assert_eq!(cache.get(high), None);
++        cache.epoch = u64::MAX << 43;
++        cache.clear();
++        assert_eq!(cache.get(high), None);
++        assert_eq!(cache.get(0), None);
++    }
++
+     #[test]
+     fn a_cached_walk_reads_only_the_leaf() {
+         for &ps in &[12u32, 14, 16] {
+@@ -560,4 +621,77 @@ mod tests {
+             Fault::ACCESS_FLAG
+         );
+     }
++
++    #[test]
++    fn walk_cache_never_caches_l2_block_descriptors() {
++        let (mem, base) = memory();
++        let va = 0x4000_0000;
++        let tables = base + 0x10_0000;
++        let t0 = tables;
++        let t1 = tables + 0x1000;
++        let t2 = tables + 0x2000;
++        mem.write_u64(t0 + ((va >> 39) & 0x1ff) * 8, t1 | 3)
++            .unwrap();
++        mem.write_u64(t1 + ((va >> 30) & 0x1ff) * 8, t2 | 3)
++            .unwrap();
++        let l2_slot = t2 + ((va >> 21) & 0x1ff) * 8;
++        // L2 2 MiB block descriptor (bits [1:0] == 0b01) with AF = 0.
++        let block = (va & !((1u64 << 21) - 1)) | 1 | (0b01 << 6);
++        mem.write_u64(l2_slot, block).unwrap();
++        let r = regs(16, t0);
++        let mut cache = WalkCache::default();
++        let fault =
++            translate_cached(&mem, &r, 0, va + 0x100, Access::Read, &mut cache).unwrap_err();
++        assert_eq!(fault.fsc, Fault::ACCESS_FLAG | 2);
++        // Set AF = 1 in RAM without invalidating WalkCache (Arm DDI 0487 allows
++        // omitting TLBI on AF 0 -> 1); the next walk must observe the update.
++        mem.write_u64(l2_slot, block | (1 << 10)).unwrap();
++        let t = translate_cached(&mem, &r, 0, va + 0x100, Access::Read, &mut cache).unwrap();
++        assert_eq!(t.pa, va + 0x100);
++        assert_eq!(t.size_shift, 21);
++    }
++
++    #[test]
++    fn pan_blocks_el1_data_access_to_el0_pages_only() {
++        let (mem, base) = memory();
++        let va = 0x4008_0000;
++        for ap in [0b01, 0b11] {
++            let (tcr, ttbr0) = identity_map(&mem, base + 0x10_0000, 12, va, ap);
++            let r = regs(tcr, ttbr0);
++            assert_eq!(
++                translate_with_pan(&mem, &r, 1, va, Access::Read, true)
++                    .unwrap_err()
++                    .fsc
++                    & 0x3c,
++                Fault::PERMISSION
++            );
++            assert_eq!(
++                translate_with_pan(&mem, &r, 1, va, Access::Write, true)
++                    .unwrap_err()
++                    .fsc
++                    & 0x3c,
++                Fault::PERMISSION
++            );
++            assert!(translate_with_pan(&mem, &r, 0, va, Access::Read, true).is_ok());
++            assert_eq!(
++                translate_with_pan(&mem, &r, 1, va, Access::Execute, true).is_ok(),
++                ap == 0b11,
++                "PAN never changes execute checks (AP=0b01 stays PXN)"
++            );
++            assert!(
++                translate_with_pan(&mem, &r, 1, va, Access::Read, false)
++                    .unwrap()
++                    .el0
++            );
++        }
++        for ap in [0b00, 0b10] {
++            let (tcr, ttbr0) = identity_map(&mem, base + 0x10_0000, 12, va, ap);
++            let r = regs(tcr, ttbr0);
++            assert!(
++                !translate_with_pan(&mem, &r, 1, va, Access::Read, true)
++                    .unwrap()
++                    .el0
++            );
++        }
++    }
+ }
+diff --git a/crates/crate-jit/src/smp.rs b/crates/crate-jit/src/smp.rs
+index 3159581..30a9e72 100644
+--- a/crates/crate-jit/src/smp.rs
++++ b/crates/crate-jit/src/smp.rs
+@@ -40,10 +40,21 @@
+ //! TTBR0, so it only ever holds those of the address space it runs, which it
+ //! publishes here before it fills any.
+ 
++use std::cell::Cell;
+ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering, fence};
+ use std::sync::{Condvar, Mutex};
+ use std::time::{Duration, Instant};
+ 
++thread_local! {
++    static CURRENT_CPU: Cell<Option<usize>> = const { Cell::new(None) };
++}
++
++/// Records which guest CPU this host thread runs, so `Smp::wake` can skip
++/// waking a sleeping condvar for the calling thread itself.
++pub fn set_current_cpu(cpu: Option<usize>) {
++    CURRENT_CPU.with(|c| c.set(cpu));
++}
++
+ use crate_core::cpu::CpuWaker;
+ use crate_core::run::RunControl;
+ 
+@@ -92,7 +103,9 @@ const NO_ASID: u64 = u64::MAX;
+ /// Pages of the bitmap of physical pages any CPU translated code from.
+ const CODE_BITS: usize = 1 << 16;
+ 
+-/// One CPU's shared slot.
++/// One CPU's shared slot, aligned to a 128-byte cache line to avoid false
++/// sharing of `generation` and pending flags across cores.
++#[repr(align(128))]
+ pub struct Slot {
+     state: AtomicPtr<CpuState>,
+     /// Odd while the CPU runs guest code.
+@@ -101,6 +114,11 @@ pub struct Slot {
+     wake: Condvar,
+     queue: Mutex<Queue>,
+     pending: AtomicBool,
++    /// Subset of `pending`: at least one TLB maintenance op is queued.
++    tlb_pending: AtomicBool,
++    /// True while this CPU thread executes inside `crate_jit_enter` (including
++    /// MMIO leave windows), so a self-directed IRQ sets `exit_request`.
++    in_guest: AtomicBool,
+     /// The ASID of the address space the CPU runs, or NO_ASID.
+     asid: AtomicU64,
+ }
+@@ -127,6 +145,8 @@ impl Smp {
+                     wake: Condvar::new(),
+                     queue: Mutex::new(Queue::default()),
+                     pending: AtomicBool::new(false),
++                    tlb_pending: AtomicBool::new(false),
++                    in_guest: AtomicBool::new(false),
+                     asid: AtomicU64::new(NO_ASID),
+                 })
+                 .collect(),
+@@ -219,12 +239,16 @@ impl Smp {
+                 return;
+             }
+         }
+-        let wait = match deadline {
+-            Some(d) => ticks_until(d).min(Duration::from_millis(100)),
+-            None => Duration::from_millis(100),
+-        };
+-        if !wait.is_zero() {
+-            let _unused = slot.wake.wait_timeout(guard, wait).unwrap();
++        match deadline {
++            Some(d) => {
++                let wait = ticks_until(d).min(Duration::from_secs(60));
++                if !wait.is_zero() {
++                    let _unused = slot.wake.wait_timeout(guard, wait).unwrap();
++                }
++            }
++            None => {
++                let _unused = slot.wake.wait(guard).unwrap();
++            }
+         }
+     }
+ 
+@@ -241,11 +265,52 @@ impl Smp {
+         true
+     }
+ 
++    /// Records whether `cpu` is inside translated guest code (no TLS lookup).
++    pub fn set_in_guest(&self, cpu: usize, in_guest: bool) {
++        self.slots[cpu].in_guest.store(in_guest, Ordering::Relaxed);
++    }
++
++    /// Re-enters guest code after leaving for host MMIO, checking only
++    /// queued TLB operations (code invalidations stay queued for the next
++    /// dispatcher/ISB sync).
++    pub fn enter_tlb(&self, cpu: usize) -> bool {
++        let slot = &self.slots[cpu];
++        slot.generation.fetch_add(1, Ordering::Relaxed);
++        fence(Ordering::SeqCst);
++        if slot.tlb_pending.load(Ordering::Relaxed) {
++            slot.generation.fetch_add(1, Ordering::Release);
++            return false;
++        }
++        true
++    }
++
+     /// The CPU has left guest code.
+     pub fn leave(&self, cpu: usize) {
+         self.slots[cpu].generation.fetch_add(1, Ordering::Release);
+     }
+ 
++    /// Drains only queued TLB operations for `cpu`, leaving queued code
++    /// invalidations intact for the dispatcher.
++    pub fn take_tlb(&self, cpu: usize) -> Vec<Remote> {
++        let slot = &self.slots[cpu];
++        if !slot.tlb_pending.load(Ordering::Acquire) {
++            return Vec::new();
++        }
++        let mut q = slot.queue.lock().unwrap();
++        slot.tlb_pending.store(false, Ordering::Release);
++        let out = if q.tlb_all {
++            q.tlb.clear();
++            q.tlb_all = false;
++            vec![Remote::FlushAll]
++        } else {
++            std::mem::take(&mut q.tlb)
++        };
++        if q.code.is_empty() && !q.code_all {
++            slot.pending.store(false, Ordering::Release);
++        }
++        out
++    }
++
+     /// The operations posted to `cpu`: TLB ones first, then code ones.
+     pub fn take(&self, cpu: usize) -> Vec<Remote> {
+         let slot = &self.slots[cpu];
+@@ -253,6 +318,7 @@ impl Smp {
+             return Vec::new();
+         }
+         let mut q = slot.queue.lock().unwrap();
++        slot.tlb_pending.store(false, Ordering::Release);
+         slot.pending.store(false, Ordering::Release);
+         let mut out = if q.tlb_all {
+             vec![Remote::FlushAll]
+@@ -321,8 +387,11 @@ impl Smp {
+                     }
+                 }
+             }
+-            drop(q);
++            if !code {
++                slot.tlb_pending.store(true, Ordering::Release);
++            }
+             slot.pending.store(true, Ordering::Release);
++            drop(q);
+             posted[cpu.min(63)] = true;
+         }
+         fence(Ordering::SeqCst);
+@@ -369,8 +438,9 @@ impl Smp {
+             let mut q = slot.queue.lock().unwrap();
+             q.tlb_all = true;
+             q.tlb.clear();
+-            drop(q);
++            slot.tlb_pending.store(true, Ordering::Release);
+             slot.pending.store(true, Ordering::Release);
++            drop(q);
+         }
+         fence(Ordering::SeqCst);
+         let mut running = Vec::new();
+@@ -421,10 +491,14 @@ impl Smp {
+                     }
+                 }
+             }
+-            let wait = next.map_or(Duration::from_millis(50), |d| {
+-                ticks_until(d).clamp(Duration::from_micros(20), Duration::from_millis(50))
+-            });
+-            state = self.alarm.cond.wait_timeout(state, wait).unwrap().0;
++            state = match next {
++                Some(d) => {
++                    let wait =
++                        ticks_until(d).clamp(Duration::from_micros(20), Duration::from_secs(60));
++                    self.alarm.cond.wait_timeout(state, wait).unwrap().0
++                }
++                None => self.alarm.cond.wait(state).unwrap(),
++            };
+         }
+     }
+ 
+@@ -440,6 +514,14 @@ impl CpuWaker for Smp {
+         if let Some(s) = self.state(cpu) {
+             s.irq_wakes().fetch_add(1, Ordering::Release);
+             s.irq_hint().store(1, Ordering::Release);
++            if CURRENT_CPU.with(|c| c.get()) == Some(cpu) {
++                if self.slots[cpu].in_guest.load(Ordering::Relaxed) {
++                    s.kick();
++                }
++                return;
++            }
++        } else if CURRENT_CPU.with(|c| c.get()) == Some(cpu) {
++            return;
+         }
+         self.kick(cpu);
+     }
+@@ -518,4 +600,37 @@ mod tests {
+         }
+         assert!(smp.passed(&smp.post_flush()), "nobody was in guest code");
+     }
++
++    #[test]
++    fn leaving_during_mmio_unblocks_broadcast_and_preserves_code_ops() {
++        let smp = std::sync::Arc::new(Smp::new(2, std::sync::Arc::new(RunControl::new())));
++        assert!(smp.enter(1));
++        smp.leave(1);
++        smp.broadcast(0, Remote::FlushAll);
++        smp.broadcast(0, Remote::CodeAll);
++        assert_eq!(smp.take_tlb(1), [Remote::FlushAll]);
++        assert!(smp.enter_tlb(1), "only code invalidation remains");
++        smp.leave(1);
++        assert!(
++            !smp.enter(1),
++            "code invalidation still pending for dispatcher"
++        );
++        assert_eq!(smp.take(1), [Remote::CodeAll]);
++        assert!(smp.enter(1));
++        smp.leave(1);
++    }
++
++    #[test]
++    fn sleep_wakes_without_polling() {
++        let smp = std::sync::Arc::new(Smp::new(1, std::sync::Arc::new(RunControl::new())));
++        let waker = smp.clone();
++        let t = std::thread::spawn(move || {
++            std::thread::sleep(Duration::from_millis(10));
++            waker.kick(0);
++        });
++        let started = Instant::now();
++        smp.sleep(0, None);
++        t.join().unwrap();
++        assert!(started.elapsed() < Duration::from_secs(1));
++    }
+ }
+diff --git a/crates/crate-jit/src/state.rs b/crates/crate-jit/src/state.rs
+index cbe1d9d..28d9e0e 100644
+--- a/crates/crate-jit/src/state.rs
++++ b/crates/crate-jit/src/state.rs
+@@ -56,6 +56,11 @@ pub const JC_ENTRIES: usize = 1 << JC_BITS;
+ /// reaches all ones (virtual addresses have at most 56 significant bits).
+ pub const TLB_INVALID: u64 = u64::MAX;
+ 
++/// Bit position of the 12-bit EL0 context number inside an EL0 `TlbEntry.tag`.
++/// `va >> TLB_SHIFT` uses bits 0..51; `0xfff` in bits 52..63 is reserved for `TLB_INVALID`.
++pub const TLB_CTX_SHIFT: u32 = 52;
++pub const TLB_TAG_VA_MASK: u64 = (1u64 << TLB_CTX_SHIFT) - 1;
++
+ /// The exclusive monitor's address when nothing is reserved. Guest address 0
+ /// is never RAM in the machines crate builds, so it cannot be a real
+ /// reservation, and clearing the monitor is a store of the zero register.
+@@ -276,7 +281,10 @@ pub struct CpuState {
+     pub irq_wakes: u32,
+     /// Where a block puts its exit code before returning.
+     pub exit: u32,
+-    pub _pad0: u32,
++    /// Non-zero when any EL0-accessible (`AP[1]=1`) page was filled into an
++    /// EL1 software TLB while `PSTATE.PAN == 0`. Inline `MSR PAN, #1` tests
++    /// this word and only exits to flush `el0_in_el1` when it is non-zero.
++    pub el0_in_el1_dirty: u32,
+     /// The guest PC to resume at on a Branch/WFI/Call exit.
+     pub next_pc: u64,
+     /// The guest virtual address of the 4 KiB page the running block's code
+@@ -307,7 +315,9 @@ pub struct CpuState {
+     pub pending_site: u64,
+     pub pending_host: u64,
+     pub pending_key: u64,
+-    pub _pad1: u64,
++    /// Active EL0 context ID in bits 63:52 (`0..=0xffe`, never `0xfff`),
++    /// ORed into EL0 software-TLB tags so context switches keep EL0 TLB entries warm.
++    pub tlb_key: u64,
+ 
+     /// Guest V0..V31, 16 bytes each.
+     pub v: [[u8; 16]; 32],
+@@ -452,6 +462,7 @@ pub mod offsets {
+     pub const EXIT_REQUEST: u32 = at(offset_of!(CpuState, exit_request));
+     pub const IRQ_HINT: u32 = at(offset_of!(CpuState, irq_hint));
+     pub const EXIT: u32 = at(offset_of!(CpuState, exit));
++    pub const EL0_IN_EL1_DIRTY: u32 = at(offset_of!(CpuState, el0_in_el1_dirty));
+     pub const NEXT_PC: u32 = at(offset_of!(CpuState, next_pc));
+     pub const PAGE_VA: u32 = at(offset_of!(CpuState, page_va));
+     pub const CHAIN_SITE: u32 = at(offset_of!(CpuState, chain_site));
+@@ -474,6 +485,7 @@ pub mod offsets {
+     pub const JC_LOOKUPS: u32 = at(offset_of!(CpuState, jc_lookups));
+     pub const PENDING_SITE: u32 = at(offset_of!(CpuState, pending_site));
+     pub const PENDING_HOST: u32 = at(offset_of!(CpuState, pending_host));
++    pub const TLB_KEY: u32 = at(offset_of!(CpuState, tlb_key));
+ 
+     /// The offset of `jc_key` for code at `el`.
+     pub const fn jc_key(el: u32) -> u32 {
+@@ -542,6 +554,7 @@ mod tests {
+             offsets::SLOW_RET,
+             offsets::MONITOR,
+             offsets::MONITOR_VALUE,
++            offsets::TLB_KEY,
+             offsets::jc_key(0),
+             offsets::jc_key(1),
+             offsets::FPCR,
+@@ -565,6 +578,7 @@ mod tests {
+             offsets::EXIT_REQUEST + 4
+         );
+         assert_eq!(offsets::IRQ_HINT % 4, 0);
++        assert_eq!(offsets::EL0_IN_EL1_DIRTY % 4, 0);
+         // Pairs of X registers, the scratch slots and the pending chain:
+         // STP reaches 504.
+         assert!(offsets::x(29) <= 504 && offsets::scratch(2) <= 504);
+diff --git a/crates/crate-jit/src/translate.rs b/crates/crate-jit/src/translate.rs
+index 50cab7e..e243098 100644
+--- a/crates/crate-jit/src/translate.rs
++++ b/crates/crate-jit/src/translate.rs
+@@ -825,6 +825,14 @@ impl Block {
+                     self.emit_daif_imm(op2 == 0b110, crm, pc);
+                     return self.terminated;
+                 }
++                if self.ctx.fast_paths() && self.ctx.el == 1 && op1 == 0b000 && op2 == 0b100 {
++                    self.emit_pan_imm(crm & 1 != 0, word, pc);
++                    return self.terminated;
++                }
++                if self.ctx.fast_paths() && op1 == 0b011 && op2 == 0b001 {
++                    self.emit_ssbs_imm(crm & 1 != 0);
++                    return self.terminated;
++                }
+                 self.system_exit(word, pc);
+                 true
+             }
+@@ -1359,17 +1367,30 @@ impl Block {
+             self.emit_slow_inline(word, pc, regs.as_slice());
+             return;
+         }
+-        let [a, b, c] = self.scratch(ops.mask());
++        let el = if m.unprivileged { 0 } else { self.ctx.el };
++        let va_uses_a = literal.is_some()
++            || m.rn == 31
++            || m.rn == 18
++            || m.index_reg.is_some()
++            || (m.pre && m.offset != 0);
++        let (a, b, c, tlb_key_reg) = if el == 0 && va_uses_a {
++            let mut s = [0; 4];
++            self.scratch_into(ops.mask(), &mut s);
++            (s[0], s[1], s[2], Some(s[3]))
++        } else {
++            let [a, b, c] = self.scratch(ops.mask());
++            (a, b, c, (el == 0).then_some(a))
++        };
+         let cache = self.cache;
+         let slow = self.asm.label();
+         let resume = self.asm.label();
+ 
+         let va = self.emit_va(&m, literal, a, c);
++        debug_assert!(tlb_key_reg.is_none_or(|k| k != va && k != b && k != c));
+         if m.align > 1 {
+             self.asm.emit(and_imm(true, c, va, (m.align - 1) as u64));
+             self.asm.cbnz(true, c, slow);
+         }
+-        let el = if m.unprivileged { 0 } else { self.ctx.el };
+         let kind = if m.load
+             && !matches!(
+                 m.kind,
+@@ -1380,7 +1401,16 @@ impl Block {
+             TlbKind::Store
+         };
+         let crosses = m.total > 1 && m.align < m.total;
+-        self.emit_tlb_check(m.total, crosses, tlb_index(el, kind), va, b, c, slow);
++        self.emit_tlb_check(
++            m.total,
++            crosses,
++            tlb_index(el, kind),
++            va,
++            b,
++            c,
++            tlb_key_reg,
++            slow,
++        );
+         // A single register's access adds the offset to the host page itself
+         // (`[va, b]`); the others run at the host address with no offset.
+         let indexed = matches!(m.kind, MemKind::Gpr | MemKind::Vec);
+@@ -1488,10 +1518,18 @@ impl Block {
+     /// address of the group's base, and a failure goes to the stretch's copy.
+     fn emit_group_check(&mut self, g: &Group, m0: &Mem, avoid: u32) {
+         let hb = g.hb;
+-        let [b, c] = self.scratch2(avoid);
+         // The lowest address, from the base before the first access's
+         // writeback.
+         let low = if m0.writeback { m0.offset } else { 0 } + g.lo;
++        let anchor_uses_c = g.base == 31 || low != 0;
++        let avoid = avoid | if g.base < 31 { 1 << g.base } else { 0 };
++        let (b, c, key_reg) = if self.ctx.el == 0 && anchor_uses_c {
++            let [b, c, k] = self.scratch(avoid);
++            (b, c, Some(k))
++        } else {
++            let [b, c] = self.scratch2(avoid);
++            (b, c, (self.ctx.el == 0).then_some(c))
++        };
+         let anchor = match g.base {
+             31 => {
+                 self.asm.emit(ldr_imm(3, c, SP, offsets::SP));
+@@ -1506,6 +1544,7 @@ impl Block {
+                 c
+             }
+         };
++        debug_assert!(key_reg.is_none_or(|k| k != anchor && k != b && k != hb));
+         let span = (g.hi - g.lo) as u32;
+         if span > 0 {
+             self.asm.emit(add_imm(true, b, anchor, span, false));
+@@ -1518,10 +1557,20 @@ impl Block {
+         } else {
+             TlbKind::Load
+         };
++        if let Some(k) = key_reg {
++            self.asm.emit(ldr_imm(3, k, SP, offsets::TLB_KEY));
++        }
+         let at = self.emit_tlb_entry(b, tlb_index(self.ctx.el, kind));
++        if let Some(k) = key_reg {
++            self.asm.emit(orr_reg(true, k, k, anchor, LSR, TLB_SHIFT));
++        }
+         self.asm.emit(ldp(hb, b, b, at));
+-        self.asm
+-            .emit(emit::sub_reg_shifted(hb, hb, anchor, LSR, TLB_SHIFT));
++        if let Some(k) = key_reg {
++            self.asm.emit(emit::sub_reg(true, hb, hb, k));
++        } else {
++            self.asm
++                .emit(emit::sub_reg_shifted(hb, hb, anchor, LSR, TLB_SHIFT));
++        }
+         let fail = self.asm.label();
+         self.asm.cbnz(true, hb, fail);
+         self.group_fail = Some((fail, self.cache));
+@@ -1609,6 +1658,7 @@ impl Block {
+         va: Reg,
+         b: Reg,
+         c: Reg,
++        key_reg: Option<Reg>,
+         slow: Label,
+     ) {
+         if crosses {
+@@ -1617,10 +1667,20 @@ impl Block {
+         } else {
+             self.asm.emit(ubfx(b, va, TLB_SHIFT, TLB_BITS));
+         }
++        if let Some(k) = key_reg {
++            self.asm.emit(ldr_imm(3, k, SP, offsets::TLB_KEY));
++        }
+         let at = self.emit_tlb_entry(b, tlb);
++        if let Some(k) = key_reg {
++            self.asm.emit(orr_reg(true, k, k, va, LSR, TLB_SHIFT));
++        }
+         self.asm.emit(ldp(c, b, b, at));
+-        self.asm
+-            .emit(emit::sub_reg_shifted(c, c, va, LSR, TLB_SHIFT));
++        if let Some(k) = key_reg {
++            self.asm.emit(emit::sub_reg(true, c, c, k));
++        } else {
++            self.asm
++                .emit(emit::sub_reg_shifted(c, c, va, LSR, TLB_SHIFT));
++        }
+         self.asm.cbnz(true, c, slow);
+     }
+ 
+@@ -1782,7 +1842,14 @@ impl Block {
+             return;
+         }
+         let avoid = if rt < 31 { 1 << rt } else { 0 };
+-        let [a, b, c] = self.scratch(avoid);
++        let (a, b, c, tlb_key_reg) = if self.ctx.el == 0 {
++            let mut s = [0; 4];
++            self.scratch_into(avoid, &mut s);
++            (s[0], s[1], s[2], Some(s[3]))
++        } else {
++            let [a, b, c] = self.scratch(avoid);
++            (a, b, c, None)
++        };
+         let cache = self.cache;
+         let slow = self.asm.label();
+         let resume = self.asm.label();
+@@ -1796,7 +1863,7 @@ impl Block {
+         }
+         // A 64-byte aligned block never crosses a page.
+         let tlb = tlb_index(self.ctx.el, TlbKind::Store);
+-        self.emit_tlb_check(64, false, tlb, a, b, c, slow);
++        self.emit_tlb_check(64, false, tlb, a, b, c, tlb_key_reg, slow);
+         self.asm.emit(add_reg(true, b, b, a, LSL, 0));
+         for off in [0, 16, 32, 48] {
+             self.asm.emit(stp(XZR, XZR, b, off));
+@@ -2228,6 +2295,42 @@ impl Block {
+             }
+             return true;
+         }
++        if reg == sr::PAN && el1 && read {
++            self.load_state_into(rt, o::PSTATE);
++            if rt != 31 {
++                let r = if rt == 18 { 16 } else { rt };
++                if rt == 18 {
++                    self.asm.emit(str_imm(3, 16, SP, o::scratch(0)));
++                    self.asm.emit(ldr_imm(3, 16, SP, o::x(18)));
++                }
++                self.asm.emit(and_imm(true, r, r, 1 << 22));
++                if rt == 18 {
++                    self.asm.emit(str_imm(3, 16, SP, o::x(18)));
++                    self.asm.emit(ldr_imm(3, 16, SP, o::scratch(0)));
++                }
++            }
++            return true;
++        }
++        if reg == sr::SSBS {
++            if read {
++                self.load_state_into(rt, o::PSTATE);
++                if rt != 31 {
++                    let r = if rt == 18 { 16 } else { rt };
++                    if rt == 18 {
++                        self.asm.emit(str_imm(3, 16, SP, o::scratch(0)));
++                        self.asm.emit(ldr_imm(3, 16, SP, o::x(18)));
++                    }
++                    self.asm.emit(and_imm(true, r, r, 1 << 12));
++                    if rt == 18 {
++                        self.asm.emit(str_imm(3, 16, SP, o::x(18)));
++                        self.asm.emit(ldr_imm(3, 16, SP, o::scratch(0)));
++                    }
++                }
++            } else {
++                self.emit_ssbs_write(rt);
++            }
++            return true;
++        }
+         false
+     }
+ 
+@@ -2284,6 +2387,65 @@ impl Block {
+         self.unmask_check(pc);
+     }
+ 
++    /// MSR SSBS, Xt: replaces PSTATE.SSBS (bit 12).
++    fn emit_ssbs_write(&mut self, rt: u32) {
++        self.need(rt, true, false);
++        self.asm.emit(stp(16, 17, SP, offsets::scratch(0) as i32));
++        match rt {
++            31 => self.asm.emit(movz(true, 17, 0, 0)),
++            18 => {
++                self.asm.emit(ldr_imm(3, 17, SP, offsets::x(18)));
++                self.asm.emit(and_imm(true, 17, 17, 1 << 12));
++            }
++            r => self.asm.emit(and_imm(true, 17, r, 1 << 12)),
++        }
++        self.asm.emit(ldr_imm(3, 16, SP, offsets::PSTATE));
++        self.asm.emit(and_imm(true, 16, 16, !(1u64 << 12)));
++        self.asm.emit(orr_reg(true, 16, 16, 17, LSL, 0));
++        self.asm.emit(str_imm(3, 16, SP, offsets::PSTATE));
++        self.asm.emit(ldp(16, 17, SP, offsets::scratch(0) as i32));
++    }
++
++    /// MSR SSBS, #imm.
++    fn emit_ssbs_imm(&mut self, enable: bool) {
++        self.asm.emit(str_imm(3, 16, SP, offsets::scratch(0)));
++        self.asm.emit(ldr_imm(3, 16, SP, offsets::PSTATE));
++        if enable {
++            self.asm.emit(orr_imm(true, 16, 16, 1 << 12));
++        } else {
++            self.asm.emit(and_imm(true, 16, 16, !(1u64 << 12)));
++        }
++        self.asm.emit(str_imm(3, 16, SP, offsets::PSTATE));
++        self.asm.emit(ldr_imm(3, 16, SP, offsets::scratch(0)));
++    }
++
++    /// MSR PAN, #imm. On `PAN 0 -> 1`, stay inline unless EL0-accessible
++    /// pages were cached in an EL1 software TLB (`el0_in_el1_dirty != 0`).
++    fn emit_pan_imm(&mut self, enable: bool, word: u32, pc: u64) {
++        self.asm.emit(str_imm(3, 16, SP, offsets::scratch(0)));
++        self.asm.emit(ldr_imm(3, 16, SP, offsets::PSTATE));
++        if !enable {
++            self.asm.emit(and_imm(true, 16, 16, !(1u64 << 22)));
++            self.asm.emit(str_imm(3, 16, SP, offsets::PSTATE));
++            self.asm.emit(ldr_imm(3, 16, SP, offsets::scratch(0)));
++            return;
++        }
++        self.asm.emit(orr_imm(true, 16, 16, 1 << 22));
++        self.asm.emit(str_imm(3, 16, SP, offsets::PSTATE));
++        self.asm.emit(ldr_imm(2, 16, SP, offsets::EL0_IN_EL1_DIRTY));
++        let flush = self.asm.label();
++        self.asm.cbnz(false, 16, flush);
++        self.asm.emit(ldr_imm(3, 16, SP, offsets::scratch(0)));
++        let was_cold = self.asm.is_cold();
++        self.asm.set_cold(true);
++        self.asm.bind(flush);
++        self.asm.emit(ldr_imm(3, 16, SP, offsets::scratch(0)));
++        let (terminated, cache) = (self.terminated, self.cache);
++        self.system_exit(word, pc);
++        (self.terminated, self.cache) = (terminated, cache);
++        self.asm.set_cold(was_cold);
++    }
++
+     /// MSR DAIFSet/DAIFClr, #imm.
+     fn emit_daif_imm(&mut self, set: bool, crm: u32, pc: u64) {
+         let mask = ((crm as u64) & 0xf) << 6;
+@@ -2368,6 +2530,8 @@ mod sr {
+     }
+     pub const NZCV: u16 = enc(3, 3, 4, 2, 0);
+     pub const DAIF: u16 = enc(3, 3, 4, 2, 1);
++    pub const PAN: u16 = enc(3, 0, 4, 2, 3);
++    pub const SSBS: u16 = enc(3, 3, 4, 2, 6);
+     pub const FPCR: u16 = enc(3, 3, 4, 4, 0);
+     pub const FPSR: u16 = enc(3, 3, 4, 4, 1);
+     pub const CURRENT_EL: u16 = enc(3, 0, 4, 2, 2);

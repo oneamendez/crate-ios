@@ -1,0 +1,1398 @@
+diff --git a/crates/crate-core/src/display.rs b/crates/crate-core/src/display.rs
+index 365a87c..d066cc0 100644
+--- a/crates/crate-core/src/display.rs
++++ b/crates/crate-core/src/display.rs
+@@ -93,6 +93,15 @@ impl Mode {
+     }
+ }
+ 
++/// The complete screen is readable from the current GLES read framebuffer
++/// at `source`. Its first row is the screen's top. Cursor pixels are
++/// premultiplied RGBA and their origin may be negative.
++pub struct GlFrame<'a> {
++    pub source: Rect,
++    pub cursor: Option<(i32, i32, u32, u32, &'a [u8])>,
++    pub cursor_only: bool,
++}
++
+ /// Where a display's frames go.
+ pub trait DisplaySink: Send + Sync {
+     /// Whether anyone shows the display now. A frame costs a copy out of the
+@@ -101,6 +110,18 @@ pub trait DisplaySink: Send + Sync {
+     /// A new frame, on the GPU's thread. Its pixels are valid only during the
+     /// call.
+     fn frame(&self, frame: &Frame);
++
++    /// Opt in only if all active consumers can use a GL scanout.
++    fn wants_gl(&self) -> bool {
++        false
++    }
++
++    /// Called with the renderer's read FBO current on the GPU thread.
++    /// Consume before returning, or return false for a full CPU repaint.
++    /// None releases context-local objects before reset or shutdown.
++    fn gl_frame(&self, _frame: Option<&GlFrame>) -> bool {
++        false
++    }
+ }
+ 
+ /// What a viewer can ask of a display.
+diff --git a/crates/crate-core/src/gpu.rs b/crates/crate-core/src/gpu.rs
+index bd24473..a8f0210 100644
+--- a/crates/crate-core/src/gpu.rs
++++ b/crates/crate-core/src/gpu.rs
+@@ -133,6 +133,8 @@ pub enum Timeline {
+ }
+ 
+ pub trait Renderer {
++    /// Called only by the renderer's own thread, outside the device lock.
++    fn set_qos(&mut self, _qos: crate::run::WorkerQos) {}
+     /// For log messages: the renderer and what it runs on.
+     fn description(&self) -> String;
+ 
+@@ -197,11 +199,24 @@ pub trait Renderer {
+     /// A fence after everything submitted so far on `timeline`, for
+     /// `context` (the device's own timeline also takes one).
+     fn create_fence(&mut self, fence: u64, context: u32, timeline: Timeline) -> RendererResult<()>;
++    /// While fences are outstanding the worker may sleep inside the renderer.
++    /// The kick must interrupt even a wait that is just about to begin.
++    fn fence_kick(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
++        None
++    }
++    fn wait_fence(&self, _timeout: std::time::Duration) {}
++
+     /// Looks for finished work, and returns the fences retired since the last
+     /// call, each timeline's oldest first. A fence retires every earlier one
+     /// on its timeline, whether reported or not.
+     fn poll(&mut self) -> Vec<(Timeline, u64)>;
+ 
++    /// Run the display callback in a separate shared GLES context with
++    /// the resource attached for reading. None is for teardown only.
++    fn with_gl_frame(&mut self, _resource: Option<u32>, _show: &mut dyn FnMut() -> bool) -> bool {
++        false
++    }
++
+     /// Copies `rect` of a 2D resource into `out`, `stride` bytes a row, as
+     /// R, G, B, A.
+     fn read(
+diff --git a/crates/crate-devices/src/virtio/gpu/edid.rs b/crates/crate-devices/src/virtio/gpu/edid.rs
+index bbb8b08..f5bdbfb 100644
+--- a/crates/crate-devices/src/virtio/gpu/edid.rs
++++ b/crates/crate-devices/src/virtio/gpu/edid.rs
+@@ -4,8 +4,8 @@
+ 
+ //! An EDID (VESA E-EDID 1.4) offering exactly the modes the display was given:
+ //! each as a detailed timing descriptor, the first one preferred, with CVT
+-//! timings at 60 Hz. The base block holds three and a monitor name; the rest
+-//! go in CTA-861 extension blocks, six to a block.
++//! timings at 60 Hz and an optional preferred 30 or 120 Hz timing. The base
++//! block holds three and a monitor name. Each extension holds six more.
+ 
+ use crate_core::display::Mode;
+ 
+@@ -47,7 +47,7 @@ pub fn cvt(mode: Mode) -> Timing {
+     if crt.clock_khz <= MAX_CLOCK_KHZ {
+         crt
+     } else {
+-        cvt_reduced(mode, crt.v_sync)
++        cvt_reduced(mode, crt.v_sync, RATE)
+     }
+ }
+ 
+@@ -105,19 +105,19 @@ fn cvt_crt(mode: Mode) -> Timing {
+ }
+ 
+ /// CVT with reduced blanking (version 1): a fixed 160-pixel horizontal blank.
+-fn cvt_reduced(mode: Mode, v_sync: u32) -> Timing {
++fn cvt_reduced(mode: Mode, v_sync: u32, rate: f64) -> Timing {
+     const MIN_V_BLANK_US: f64 = 460.0;
+     const H_BLANK: f64 = 160.0;
+     const H_SYNC: f64 = 32.0;
+     const H_FRONT: f64 = 48.0;
+     let v_lines = mode.height as f64;
+-    let h_period_us = (1_000_000.0 / RATE - MIN_V_BLANK_US) / v_lines;
++    let h_period_us = (1_000_000.0 / rate - MIN_V_BLANK_US) / v_lines;
+     let vbi = ((MIN_V_BLANK_US / h_period_us).floor() + 1.0)
+         .max(MIN_V_PORCH + v_sync as f64 + MIN_V_BPORCH);
+     let total_lines = v_lines + vbi;
+     let total_pixels = mode.width as f64 + H_BLANK;
+     let clock_mhz =
+-        CLOCK_STEP_MHZ * (RATE * total_lines * total_pixels / 1_000_000.0 / CLOCK_STEP_MHZ).floor();
++        CLOCK_STEP_MHZ * (rate * total_lines * total_pixels / 1_000_000.0 / CLOCK_STEP_MHZ).floor();
+     Timing {
+         clock_khz: ((clock_mhz * 1000.0) as u32).min(MAX_CLOCK_KHZ),
+         h_active: mode.width,
+@@ -133,8 +133,7 @@ fn cvt_reduced(mode: Mode, v_sync: u32) -> Timing {
+ }
+ 
+ /// A detailed timing descriptor (18 bytes).
+-fn detailed_timing(mode: Mode) -> [u8; 18] {
+-    let t = cvt(mode);
++fn detailed_timing(mode: Mode, t: Timing) -> [u8; 18] {
+     let mut d = [0u8; 18];
+     let clock = (t.clock_khz / 10).min(u16::MAX as u32) as u16;
+     d[0..2].copy_from_slice(&clock.to_le_bytes());
+@@ -183,8 +182,23 @@ fn checksum(block: &mut [u8]) {
+ 
+ /// The EDID for `modes`, preferred first; modes past `MAX_MODES` are left out.
+ pub fn edid(modes: &[Mode]) -> Vec<u8> {
++    for_display(modes, 60)
++}
++
++/// Keep all 60 Hz modes. Only add a preferred timing if it fits
++/// both the EDID and its 16-bit pixel clock, without rounding down the rate.
++pub(super) fn for_display(modes: &[Mode], hz: u32) -> Vec<u8> {
+     let modes = &modes[..modes.len().min(MAX_MODES)];
+-    let extensions = modes
++    let mut timings: Vec<_> = modes.iter().map(|&m| detailed_timing(m, cvt(m))).collect();
++    if matches!(hz, 30 | 120) && modes.len() < MAX_MODES {
++        if let Some(&mode) = modes.first() {
++            let t = cvt_reduced(mode, cvt(mode).v_sync, f64::from(hz));
++            if t.clock_khz > 0 && t.clock_khz < MAX_CLOCK_KHZ {
++                timings.insert(0, detailed_timing(mode, t));
++            }
++        }
++    }
++    let extensions = timings
+         .len()
+         .saturating_sub(BASE_TIMINGS)
+         .div_ceil(EXTENSION_TIMINGS);
+@@ -228,8 +242,8 @@ pub fn edid(modes: &[Mode]) -> Vec<u8> {
+     }
+     for slot in 0..4 {
+         let at = 54 + 18 * slot;
+-        let descriptor = match modes.get(slot) {
+-            Some(&mode) if slot < BASE_TIMINGS => detailed_timing(mode),
++        let descriptor = match timings.get(slot) {
++            Some(&mode) if slot < BASE_TIMINGS => mode,
+             _ if slot == 3 => monitor_name("crate"),
+             // A dummy descriptor.
+             _ => {
+@@ -243,7 +257,7 @@ pub fn edid(modes: &[Mode]) -> Vec<u8> {
+     base[126] = extensions as u8;
+     checksum(base);
+ 
+-    for (n, chunk) in modes
++    for (n, chunk) in timings
+         .get(BASE_TIMINGS..)
+         .unwrap_or(&[])
+         .chunks(EXTENSION_TIMINGS)
+@@ -256,7 +270,7 @@ pub fn edid(modes: &[Mode]) -> Vec<u8> {
+         block[3] = 0;
+         for (i, &mode) in chunk.iter().enumerate() {
+             let at = 4 + 18 * i;
+-            block[at..at + 18].copy_from_slice(&detailed_timing(mode));
++            block[at..at + 18].copy_from_slice(&mode);
+         }
+         checksum(block);
+     }
+@@ -345,6 +359,48 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn phone_refresh_round_trip() {
++        let modes = [Mode::new(880, 1720)];
++        for hz in [120, 60, 30, 60, 120] {
++            let bytes = for_display(&modes, hz);
++            let timings = modes_in(&bytes);
++            assert_eq!(timings[0], (880, 1720, hz));
++            assert_eq!(timings.last(), Some(&(880, 1720, 60)));
++            assert_eq!(timings.len(), if hz == 60 { 1 } else { 2 });
++            assert_eq!(bytes.iter().copied().fold(0u8, u8::wrapping_add), 0);
++        }
++    }
++
++    #[test]
++    fn high_refresh_preserves_compatibility_modes() {
++        let modes = [
++            Mode::new(880, 1632),
++            Mode::new(1280, 720),
++            Mode::new(800, 600),
++        ];
++        let e = for_display(&modes, 120);
++        assert_eq!(
++            modes_in(&e),
++            vec![
++                (880, 1632, 120),
++                (880, 1632, 60),
++                (1280, 720, 60),
++                (800, 600, 60)
++            ]
++        );
++        for block in e.chunks(BLOCK) {
++            assert_eq!(block.iter().copied().fold(0u8, u8::wrapping_add), 0);
++        }
++        for list in [
++            vec![Mode::new(3840, 2160)],
++            vec![modes[0]; MAX_MODES],
++            vec![],
++        ] {
++            assert_eq!(for_display(&list, 120), edid(&list));
++        }
++    }
++
+     #[test]
+     fn small_lists_fit_the_base_block() {
+         let e = edid(&[Mode::new(1280, 960)]);
+@@ -354,4 +410,17 @@ mod tests {
+         assert_eq!(&e[54 + 3 * 18 + 5..54 + 3 * 18 + 11], b"crate\n");
+         assert_eq!(modes_in(&e), vec![(1280, 960, 60)]);
+     }
++
++    #[test]
++    fn uhd_4k_uses_reduced_blanking_with_valid_edid() {
++        let mode = Mode::new(3840, 2160);
++        let t = cvt(mode);
++        assert!(t.reduced, "4K60 must use CVT reduced blanking");
++        assert!(t.clock_khz <= MAX_CLOCK_KHZ);
++        assert_eq!((t.h_active, t.v_active), (3840, 2160));
++        let e = edid(&[mode]);
++        assert_eq!(e.len(), BLOCK);
++        assert_eq!(e.iter().fold(0u8, |s, &b| s.wrapping_add(b)), 0);
++        assert_eq!(modes_in(&e), vec![(3840, 2160, 60)]);
++    }
+ }
+diff --git a/crates/crate-devices/src/virtio/gpu/mod.rs b/crates/crate-devices/src/virtio/gpu/mod.rs
+index 6f68552..e17107a 100644
+--- a/crates/crate-devices/src/virtio/gpu/mod.rs
++++ b/crates/crate-devices/src/virtio/gpu/mod.rs
+@@ -43,7 +43,7 @@ use std::sync::{Arc, Condvar, Mutex};
+ use std::thread::JoinHandle;
+ use std::time::{Duration, Instant};
+ 
+-use crate_core::display::{DisplayControl, DisplaySink, Frame, Mode, Rect};
++use crate_core::display::{DisplayControl, DisplaySink, Frame, GlFrame, Mode, Rect};
+ use crate_core::gpu::{
+     BLOB_FLAG_CROSS_DEVICE, BLOB_FLAG_MAPPABLE, BLOB_FLAG_SHAREABLE, BLOB_MEM_GUEST,
+     BLOB_MEM_HOST3D, BLOB_MEM_HOST3D_GUEST, Blob, Box3d, CAPSET_VENUS, Capset, HostSlice, Renderer,
+@@ -159,6 +159,8 @@ struct Work {
+     resets_asked: u64,
+     resets_done: u64,
+     refresh: bool,
++    qos: Option<crate_core::run::WorkerQos>,
++    kick: Option<Arc<dyn Fn() + Send + Sync>>,
+     exit: bool,
+     /// The thread has ended; nobody will finish a reset.
+     gone: bool,
+@@ -170,6 +172,7 @@ struct Work {
+     /// What the guest is offered; while the display is out, what it comes
+     /// back with.
+     modes: Vec<Mode>,
++    refresh_hz: u32,
+     plug: Plug,
+ }
+ 
+@@ -219,8 +222,17 @@ struct Shared {
+ 
+ impl Shared {
+     fn poke(&self, f: impl FnOnce(&mut Work)) {
+-        f(&mut self.work.lock().unwrap());
+-        self.wake.notify_one();
++        let mut w = self.work.lock().unwrap();
++        f(&mut w);
++        self.notify(&mut w);
++    }
++
++    fn notify(&self, w: &mut Work) {
++        if let Some(kick) = w.kick.take() {
++            kick();
++        } else {
++            self.wake.notify_one();
++        }
+     }
+ }
+ 
+@@ -229,6 +241,10 @@ impl Shared {
+ pub struct GpuControl(Arc<Shared>);
+ 
+ impl GpuControl {
++    pub fn set_qos(&self, qos: crate_core::run::WorkerQos) {
++        self.0.poke(|w| w.qos = Some(qos));
++    }
++
+     /// Offers the guest new modes, the first preferred, by unplugging the
+     /// display and plugging it back in with them (see the module comment).
+     /// The same modes again change nothing; new ones while the display is out
+@@ -237,11 +253,29 @@ impl GpuControl {
+         if modes.is_empty() {
+             return;
+         }
++        self.update_display(Some(modes), None);
++    }
++
++    /// Prefer 30, 60 or 120 Hz on the first resolution when representable.
++    pub fn set_refresh_hz(&self, hz: u32) {
++        if matches!(hz, 30 | 60 | 120) {
++            self.update_display(None, Some(hz));
++        }
++    }
++
++    fn update_display(&self, modes: Option<Vec<Mode>>, refresh_hz: Option<u32>) {
+         let mut w = self.0.work.lock().unwrap();
+-        if w.modes == modes {
++        if modes.as_ref().is_none_or(|m| *m == w.modes)
++            && refresh_hz.is_none_or(|r| r == w.refresh_hz)
++        {
+             return;
+         }
+-        w.modes = modes;
++        if let Some(modes) = modes {
++            w.modes = modes;
++        }
++        if let Some(rate) = refresh_hz {
++            w.refresh_hz = rate;
++        }
+         // Without a driver there is nobody to tell; it reads them when it
+         // starts.
+         if w.interrupt.is_none() || w.plug != Plug::In {
+@@ -253,7 +287,7 @@ impl GpuControl {
+         };
+         w.raise_display_event();
+         // The GPU thread keeps the time.
+-        self.0.wake.notify_one();
++        self.0.notify(&mut w);
+     }
+ }
+ 
+@@ -286,12 +320,15 @@ impl Gpu {
+                 resets_asked: 0,
+                 resets_done: 0,
+                 refresh: false,
++                qos: None,
++                kick: None,
+                 exit: false,
+                 gone: false,
+                 events: 0,
+                 event_again: false,
+                 interrupt: None,
+                 modes: config.modes,
++                refresh_hz: 60,
+                 plug: Plug::In,
+             }),
+             wake: Condvar::new(),
+@@ -319,6 +356,9 @@ impl Gpu {
+                 let venus = capsets.iter().any(|c| c.id == CAPSET_VENUS);
+                 let window = thread_window.filter(|_| venus);
+                 let _ = ready.send((capsets.len(), window.is_some()));
++                if renderer.as_ref().and_then(|r| r.fence_kick()).is_some() {
++                    info!("virtio-gpu: fence event descriptor available");
++                }
+                 let worker = Worker {
+                     shared: thread_shared.clone(),
+                     sink,
+@@ -336,6 +376,9 @@ impl Gpu {
+                     features: 0,
+                     retiring: VecDeque::new(),
+                     control_waiting: false,
++                    used_gl: false,
++                    request: Vec::new(),
++                    words: Vec::new(),
+                     read_error: None,
+                     trace: std::env::var_os("CRATE_GPU_TRACE").is_some(),
+                 };
+@@ -449,7 +492,7 @@ impl VirtioDevice for Gpu {
+         w.plug = Plug::In;
+         w.resets_asked += 1;
+         let asked = w.resets_asked;
+-        self.shared.wake.notify_one();
++        self.shared.notify(&mut w);
+         // The guest may reuse the queues' memory once this returns, so the
+         // thread must be done with them.
+         while w.resets_done < asked && !w.gone {
+@@ -501,6 +544,8 @@ struct BlobState {
+ }
+ 
+ struct Resource {
++    /// Charge CREATE_2D against the same budget on either backend.
++    charge: usize,
+     width: u32,
+     height: u32,
+     format: u32,
+@@ -538,6 +583,8 @@ struct Scanout {
+     blob: Option<BlobLayout>,
+     /// What the screen shows, R, G, B, A, without the cursor.
+     screen: Vec<u8>,
++    /// A GL presentation makes every cached pixel stale.
++    on_gl: bool,
+     /// Flushes were skipped while nobody watched.
+     stale: bool,
+     cursor: Cursor,
+@@ -660,6 +707,9 @@ struct Worker {
+     retiring: VecDeque<Retiring>,
+     /// The control queue has requests that wait for `retiring` to empty.
+     control_waiting: bool,
++    used_gl: bool,
++    request: Vec<u8>,
++    words: Vec<u32>,
+     /// The last error reading the scanout back, so a lasting one is said
+     /// once.
+     read_error: Option<String>,
+@@ -670,7 +720,7 @@ struct Worker {
+ impl Worker {
+     fn run(mut self) {
+         loop {
+-            let (notified, refresh, reset, activation) = {
++            let (notified, refresh, reset, activation, qos) = {
+                 let mut w = self.shared.work.lock().unwrap();
+                 loop {
+                     if w.exit {
+@@ -687,6 +737,7 @@ impl Worker {
+                         || w.refresh
+                         || w.resets_asked != w.resets_done
+                         || w.activation.is_some()
++                        || w.qos.is_some()
+                     {
+                         break;
+                     }
+@@ -695,6 +746,24 @@ impl Worker {
+                         w = self.shared.wake.wait(w).unwrap();
+                         continue;
+                     }
++                    if self.retiring.is_empty() && !self.fenced.is_empty() {
++                        if let Some(renderer) = self.renderer.as_ref() {
++                            if let Some(kick) = renderer.fence_kick() {
++                                // Arm under the lock before sleeping. A queued
++                                // wake survives the interval before poll().
++                                w.kick = Some(kick);
++                                drop(w);
++                                let mut wait = Duration::from_millis(50);
++                                if let Some(by) = plug_by {
++                                    wait = wait.min(by.saturating_duration_since(Instant::now()));
++                                }
++                                renderer.wait_fence(wait);
++                                w = self.shared.work.lock().unwrap();
++                                w.kick = None;
++                                break;
++                            }
++                        }
++                    }
+                     let mut wait = plug_by.map_or(FENCE_POLL, |by| {
+                         by.saturating_duration_since(Instant::now())
+                     });
+@@ -715,8 +784,12 @@ impl Worker {
+                     std::mem::take(&mut w.refresh),
+                     reset,
+                     w.activation.take(),
++                    w.qos.take(),
+                 )
+             };
++            if let (Some(renderer), Some(qos)) = (&mut self.renderer, qos) {
++                renderer.set_qos(qos);
++            }
+             if let Some(asked) = reset {
+                 self.reset();
+                 self.shared.work.lock().unwrap().resets_done = asked;
+@@ -759,10 +832,22 @@ impl Worker {
+         self.features & feature != 0
+     }
+ 
++    fn release_display(&mut self) {
++        if let Some(renderer) = &mut self.renderer {
++            if self.used_gl {
++                renderer.with_gl_frame(None, &mut || self.sink.gl_frame(None));
++                self.used_gl = false;
++            }
++        }
++    }
++
+     /// Lets go of the queues at once, and of the renderer's resources once
+     /// no CPU can reach a blob the window showed (a reset must not wait for
+     /// the CPUs: one of them is waiting for it).
+     fn reset(&mut self) {
++        self.release_display();
++        self.request = Vec::new();
++        self.words = Vec::new();
+         self.control = None;
+         self.cursor = None;
+         self.interrupt = None;
+@@ -785,11 +870,7 @@ impl Worker {
+         steps.push(Step::ResetRenderer);
+         self.retiring.push_back(Retiring { gone, steps });
+         self.bytes_2d = 0;
+-        for scanout in &mut self.scanouts {
+-            scanout.resource = 0;
+-            scanout.blob = None;
+-            scanout.cursor = Cursor::default();
+-        }
++        self.scanouts.fill(Scanout::default());
+         self.retire();
+     }
+ 
+@@ -812,6 +893,7 @@ impl Worker {
+ 
+     /// The device is going: the CPUs have stopped, so nothing need wait.
+     fn shut_down(&mut self) {
++        self.release_display();
+         if let Some(window) = &self.window {
+             window.clear();
+         }
+@@ -835,6 +917,7 @@ impl Worker {
+             }
+         }
+         self.resources.clear();
++        self.scanouts.clear();
+     }
+ 
+     fn signal(&self) {
+@@ -862,26 +945,30 @@ impl Worker {
+                     break;
+                 }
+             };
+-            let bytes = match chain.read_all(queue.memory(), MAX_REQUEST) {
+-                Ok(bytes) => bytes,
+-                Err(e) => {
+-                    warn!("virtio-gpu: {e}");
+-                    Vec::new()
+-                }
+-            };
++            let mut bytes = std::mem::take(&mut self.request);
++            if let Err(e) = chain.read_into(queue.memory(), MAX_REQUEST, &mut bytes) {
++                warn!("virtio-gpu: {e}");
++                bytes.clear();
++            }
+             let Some(request) = parse(&bytes) else {
++                self.request = bytes;
+                 let mut answer = [0u8; HEADER];
+                 answer[0..4].copy_from_slice(&RESP_ERR_UNSPEC.to_le_bytes());
+                 used |= self.complete(&chain, &answer);
+                 continue;
+             };
+             let answer = self.command(&request);
+-            if request.fenced() {
+-                let timeline = self.timeline(&request);
++            let fence = request.fence;
++            let context = request.context;
++            let timeline = request.fenced().then(|| self.timeline(&request));
++            if bytes.capacity() <= 1 << 20 {
++                self.request = bytes;
++            }
++            if let Some(timeline) = timeline {
+                 let fenced = match &mut self.renderer {
+                     Some(renderer) => renderer
+-                        .create_fence(request.fence, request.context, timeline)
+-                        .map_err(|e| warn!("virtio-gpu: fence {}: {e}", request.fence))
++                        .create_fence(fence, context, timeline)
++                        .map_err(|e| warn!("virtio-gpu: fence {}: {e}", fence))
+                         .is_ok(),
+                     None => false,
+                 };
+@@ -889,7 +976,7 @@ impl Worker {
+                 // in the order they were made on their timeline.
+                 if fenced {
+                     self.fenced.entry(timeline).or_default().push_back(Fenced {
+-                        fence: request.fence,
++                        fence,
+                         chain,
+                         answer,
+                     });
+@@ -913,7 +1000,7 @@ impl Worker {
+     }
+ 
+     fn notify_driver(&mut self) {
+-        if self.control.as_ref().is_some_and(|q| q.needs_interrupt()) {
++        if self.control.as_mut().is_some_and(|q| q.needs_interrupt()) {
+             self.signal();
+         }
+     }
+@@ -991,7 +1078,7 @@ impl Worker {
+                 self.cursor_command(&request);
+             }
+         }
+-        if used && self.cursor.as_ref().is_some_and(|q| q.needs_interrupt()) {
++        if used && self.cursor.as_mut().is_some_and(|q| q.needs_interrupt()) {
+             self.signal();
+         }
+     }
+@@ -1016,7 +1103,20 @@ impl Worker {
+         let cursor = &mut self.scanouts[scanout].cursor;
+         cursor.x = x;
+         cursor.y = y;
+-        self.show(scanout, Rect::default());
++        if self.scanouts[scanout].on_gl {
++            if !self.sink.active() {
++                return;
++            }
++            if self.scanouts[scanout].resource == 0 {
++                return;
++            }
++            if self.present_gl(scanout, true) {
++                return;
++            }
++            self.repaint_cpu(scanout);
++        } else {
++            self.show(scanout, Rect::default());
++        }
+     }
+ 
+     fn cursor_image(&mut self, resource: u32) -> Option<(u32, u32, Vec<u8>)> {
+@@ -1031,7 +1131,12 @@ impl Worker {
+                 (w, h, pixels, format::B8G8R8A8)
+             }
+         };
+-        if pixels.len() < (w * h * 4) as usize {
++        if w == 0
++            || h == 0
++            || w > MAX_DIMENSION
++            || h > MAX_DIMENSION
++            || pixels.len() < w as usize * h as usize * 4
++        {
+             return None;
+         }
+         format::to_rgba(format::with_alpha(format), &mut pixels);
+@@ -1061,7 +1166,7 @@ impl Worker {
+                 let w = self.shared.work.lock().unwrap();
+                 // Unplugged: no EDID.
+                 let blob = if w.plug == Plug::In {
+-                    edid::edid(&w.modes)
++                    edid::for_display(&w.modes, w.refresh_hz)
+                 } else {
+                     Vec::new()
+                 };
+@@ -1164,17 +1269,44 @@ impl Worker {
+         if self.bytes_2d + bytes > MAX_2D_BYTES {
+             return Err(RESP_ERR_OUT_OF_MEMORY);
+         }
++        // A guest may attach a dumb framebuffer to its first 3D context
++        // and immediately use it as a sampler. Register the same object
++        // with the renderer from creation so it sees every 2D transfer.
++        // Keep CPU-only formats working when the renderer declines one.
++        let shared = self.negotiated(F_VIRGL)
++            && self.renderer.as_mut().is_some_and(|renderer| {
++                renderer
++                    .create_resource(&Resource3d {
++                        id,
++                        target: 2,
++                        format,
++                        bind: (1 << 1) | (1 << 3),
++                        width,
++                        height,
++                        depth: 1,
++                        array_size: 1,
++                        last_level: 0,
++                        nr_samples: 0,
++                        flags: 0,
++                    })
++                    .is_ok()
++            });
+         self.bytes_2d += bytes;
+         self.resources.insert(
+             id,
+             Resource {
++                charge: bytes,
+                 width,
+                 height,
+                 format,
+-                kind: Kind::Simple {
+-                    pixels: vec![0; bytes],
+-                    backing: Vec::new(),
+-                    backing_len: 0,
++                kind: if shared {
++                    Kind::Renderer { blob: None }
++                } else {
++                    Kind::Simple {
++                        pixels: vec![0; bytes],
++                        backing: Vec::new(),
++                        backing_len: 0,
++                    }
+                 },
+             },
+         );
+@@ -1186,8 +1318,9 @@ impl Worker {
+             .resources
+             .remove(&id)
+             .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
++        self.bytes_2d -= resource.charge;
+         match resource.kind {
+-            Kind::Simple { pixels, .. } => self.bytes_2d -= pixels.len(),
++            Kind::Simple { .. } => (),
+             Kind::Renderer { blob } => {
+                 // A blob still mapped goes once the CPUs have let go of it.
+                 let mapped = blob.and_then(|b| b.mapped);
+@@ -1234,9 +1367,20 @@ impl Worker {
+             let scanout = &mut self.scanouts[index];
+             scanout.resource = 0;
+             scanout.blob = None;
++            scanout.on_gl = false;
++            scanout
++                .screen
++                .resize(scanout.width() as usize * scanout.height() as usize * 4, 0);
+             scanout.screen.fill(0);
+             let all = Rect::new(0, 0, scanout.width(), scanout.height());
+             self.show(index, all);
++            // The sink has consumed the black frame. Drop the allocation
++            // and force a full redraw even if the same mode returns.
++            let scanout = &mut self.scanouts[index];
++            scanout.screen = Vec::new();
++            scanout.rect = Rect::default();
++            scanout.stale = false;
++            scanout.cursor.drawn = Rect::default();
+             return Ok(());
+         }
+         let resource = self
+@@ -1248,7 +1392,8 @@ impl Worker {
+         }
+         let scanout = &mut self.scanouts[index];
+         if (scanout.width(), scanout.height()) != (rect.width, rect.height) {
+-            scanout.screen = vec![0; rect.width as usize * rect.height as usize * 4];
++            scanout.screen = Vec::new();
++            scanout.on_gl = false;
+             // A new size: the next flush must fill all of it.
+             scanout.stale = true;
+             info!(
+@@ -1282,6 +1427,13 @@ impl Worker {
+             }
+             let area = rect.intersect(&scanout.rect);
+             if !area.is_empty() {
++                if self.present_gl(index, false) {
++                    continue;
++                }
++                if self.scanouts[index].on_gl || self.scanouts[index].screen.is_empty() {
++                    self.repaint_cpu(index);
++                    continue;
++                }
+                 self.update(index, area);
+                 let origin = self.scanouts[index].rect;
+                 self.show(
+@@ -1305,7 +1457,54 @@ impl Worker {
+             return;
+         }
+         scanout.stale = false;
++        if !self.present_gl(index, false) {
++            self.repaint_cpu(index);
++        }
++    }
++
++    fn present_gl(&mut self, index: usize, cursor_only: bool) -> bool {
++        let scanout = &mut self.scanouts[index];
++        if !self.sink.wants_gl()
++            || scanout.blob.is_some()
++            || !matches!(
++                self.resources.get(&scanout.resource).map(|r| &r.kind),
++                Some(Kind::Renderer { .. })
++            )
++        {
++            return false;
++        }
++        let Some(renderer) = self.renderer.as_mut() else {
++            return false;
++        };
++        let cursor = &scanout.cursor;
++        let frame = GlFrame {
++            source: scanout.rect,
++            cursor: cursor
++                .image
++                .as_ref()
++                .filter(|_| cursor.resource != 0)
++                .map(|(w, h, data)| (cursor.x, cursor.y, *w, *h, data.as_slice())),
++            cursor_only,
++        };
++        self.used_gl = true;
++        let accepted = renderer.with_gl_frame(Some(scanout.resource), &mut || {
++            self.sink.gl_frame(Some(&frame))
++        });
++        if accepted {
++            scanout.on_gl = true;
++            scanout.screen = Vec::new();
++            scanout.cursor.drawn = Rect::default();
++        }
++        accepted
++    }
++
++    fn repaint_cpu(&mut self, index: usize) {
++        let scanout = &mut self.scanouts[index];
+         let rect = scanout.rect;
++        scanout.on_gl = false;
++        scanout
++            .screen
++            .resize(rect.width as usize * rect.height as usize * 4, 0);
+         self.update(index, rect);
+         self.show(index, Rect::new(0, 0, rect.width, rect.height));
+     }
+@@ -1644,6 +1843,7 @@ impl Worker {
+         self.resources.insert(
+             id,
+             Resource {
++                charge: 0,
+                 width: 0,
+                 height: 0,
+                 format: 0,
+@@ -1756,7 +1956,8 @@ impl Worker {
+         resource.format = layout.format;
+         let scanout = &mut self.scanouts[index];
+         if (scanout.width(), scanout.height()) != (rect.width, rect.height) {
+-            scanout.screen = vec![0; rect.width as usize * rect.height as usize * 4];
++            scanout.screen = Vec::new();
++            scanout.on_gl = false;
+             scanout.stale = true;
+             info!(
+                 "virtio-gpu: scanout {index} is {}x{} (a blob)",
+@@ -1801,7 +2002,7 @@ impl Worker {
+             }
+             CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE => {
+                 let id = r.u32(0);
+-                // 2D resources are the device's own; the renderer never sees them.
++                // Only resources accepted by the renderer can be attached.
+                 if self
+                     .resources
+                     .get(&id)
+@@ -1839,6 +2040,7 @@ impl Worker {
+                 self.resources.insert(
+                     args.id,
+                     Resource {
++                        charge: 0,
+                         width: args.width,
+                         height: args.height,
+                         format: args.format,
+@@ -1885,12 +2087,20 @@ impl Worker {
+                 let Some(bytes) = r.body.get(8..8 + size) else {
+                     return Err(RESP_ERR_INVALID_PARAMETER);
+                 };
+-                let mut words: Vec<u32> = bytes
+-                    .chunks_exact(4)
+-                    .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+-                    .collect();
+-                renderer
+-                    .submit(r.context, &mut words)
++                if size & 3 != 0 {
++                    return Err(RESP_ERR_INVALID_PARAMETER);
++                }
++                self.words.clear();
++                self.words.extend(
++                    bytes
++                        .chunks_exact(4)
++                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
++                );
++                let result = renderer.submit(r.context, &mut self.words);
++                if self.words.capacity() > 1 << 18 {
++                    self.words = Vec::new();
++                }
++                result
+                     .map_err(|e| failed("a submission", e))
+                     .map_err(|_| RESP_ERR_INVALID_PARAMETER)
+             }
+diff --git a/crates/crate-devices/src/virtio/gpu/tests.rs b/crates/crate-devices/src/virtio/gpu/tests.rs
+index 6356d9e..48e14dc 100644
+--- a/crates/crate-devices/src/virtio/gpu/tests.rs
++++ b/crates/crate-devices/src/virtio/gpu/tests.rs
+@@ -22,12 +22,24 @@ type Seen = (u32, u32, Rect, Vec<u8>);
+ struct Screen {
+     active: AtomicBool,
+     frames: Mutex<Vec<Seen>>,
++    gl: AtomicBool,
++    accepted: AtomicBool,
+ }
+ 
+ impl DisplaySink for Screen {
+     fn active(&self) -> bool {
+         self.active.load(Ordering::Relaxed)
+     }
++    fn wants_gl(&self) -> bool {
++        self.gl.load(Ordering::Acquire)
++    }
++    fn gl_frame(&self, frame: Option<&GlFrame>) -> bool {
++        if let Some(f) = frame {
++            assert_eq!(f.source, Rect::new(1, 1, 2, 2));
++            self.accepted.store(true, Ordering::Release);
++        }
++        true
++    }
+     fn frame(&self, frame: &Frame) {
+         self.frames.lock().unwrap().push((
+             frame.width,
+@@ -57,6 +69,9 @@ fn cursor_config() -> QueueConfig {
+ }
+ 
+ fn machine(renderer: Option<RendererFactory>) -> Machine {
++    machine_with_features(renderer, F_VERSION_1)
++}
++fn machine_with_features(renderer: Option<RendererFactory>, features: u64) -> Machine {
+     let memory = memory();
+     let screen = Arc::new(Screen::default());
+     screen.active.store(true, Ordering::Relaxed);
+@@ -74,7 +89,7 @@ fn machine(renderer: Option<RendererFactory>) -> Machine {
+             Queue::new(memory.clone(), cursor_config()),
+         ],
+         interrupt: Interrupt::new(IrqLine::new(Arc::new(LevelRecorder::default()), 0)),
+-        features: F_VERSION_1,
++        features,
+     });
+     Machine {
+         gpu,
+@@ -245,6 +260,28 @@ impl Machine {
+     }
+ }
+ 
++#[test]
++fn rate_changes_coalesce_and_identical_rates_do_not_unplug() {
++    let mut m = machine(None);
++    let display = m.gpu.control();
++    display.set_refresh_hz(60);
++    assert_eq!(m.events(), 0);
++    display.set_refresh_hz(120);
++    assert_eq!(m.display(), [0, 0, 0]);
++    display.set_refresh_hz(30);
++    m.gpu.write_config(4, &[1, 0, 0, 0]);
++    m.send_ok(CMD_SET_SCANOUT, &[0, 0, 0, 0, 0, 0]);
++    assert_eq!(m.display(), [800, 600, 1]);
++    m.gpu.write_config(4, &[1, 0, 0, 0]);
++    display.set_refresh_hz(30);
++    assert_eq!(m.events(), 0);
++    let mut request = header(CMD_GET_EDID, 0, 0);
++    request.extend(words(&[0, 0]));
++    let answer = m.send(&request);
++    let expected = edid::for_display(&[Mode::new(800, 600), Mode::new(640, 480)], 30);
++    assert_eq!(&answer[HEADER + 8..HEADER + 8 + expected.len()], &expected);
++}
++
+ #[test]
+ fn new_modes_unplug_the_display_and_plug_it_back_in() {
+     let mut m = machine(None);
+@@ -490,9 +527,53 @@ impl Renderer for Fake {
+     fn cursor_image(&mut self, _resource: u32) -> Option<(u32, u32, Vec<u8>)> {
+         None
+     }
++    fn with_gl_frame(&mut self, _: Option<u32>, show: &mut dyn FnMut() -> bool) -> bool {
++        show()
++    }
+     fn reset(&mut self) {}
+ }
+ 
++#[test]
++fn a_2d_resource_is_available_to_a_negotiated_virgl_context() {
++    let fake = Arc::new(Mutex::new(FakeState::default()));
++    let mut m = machine_with_features(
++        Some(Box::new(move || Ok(Box::new(Fake(fake))))),
++        F_VERSION_1 | F_VIRGL,
++    );
++    m.send_ok(CMD_RESOURCE_CREATE_2D, &[2, format::B8G8R8X8, 4, 4]);
++    m.send_ok(CMD_SET_SCANOUT, &[1, 1, 2, 2, 0, 2]);
++    m.screen.gl.store(true, Ordering::Release);
++    m.send_ok(CMD_RESOURCE_FLUSH, &[1, 1, 2, 2, 2, 0]);
++    assert!(m.screen.accepted.load(Ordering::Acquire));
++    m.send_ok(CMD_RESOURCE_UNREF, &[2, 0]);
++}
++
++#[test]
++fn gl_skips_readback_and_repaints_in_full_when_switching_to_cpu() {
++    let fake = Arc::new(Mutex::new(FakeState::default()));
++    let mut m = machine(Some(Box::new(move || Ok(Box::new(Fake(fake))))));
++    m.send_ok(
++        CMD_RESOURCE_CREATE_3D,
++        &[9, 2, format::R8G8B8A8, 0, 4, 4, 1, 1, 0, 0, 0, 0],
++    );
++    m.send_ok(CMD_SET_SCANOUT, &[1, 1, 2, 2, 0, 9]);
++    m.screen.gl.store(true, Ordering::Release);
++    m.send_ok(CMD_RESOURCE_FLUSH, &[1, 1, 1, 1, 9, 0]);
++    assert!(m.screen.accepted.load(Ordering::Acquire));
++    assert!(m.screen.frames.lock().unwrap().is_empty());
++    m.screen.gl.store(false, Ordering::Release);
++    m.send_ok(CMD_RESOURCE_FLUSH, &[2, 2, 1, 1, 9, 0]);
++    let (_, _, dirty, pixels) = m.frame(1);
++    assert_eq!(dirty, Rect::new(0, 0, 2, 2));
++    assert_eq!(pixels, vec![7; 16]);
++    let mut submit = header(CMD_SUBMIT_3D, 0, 0);
++    submit.extend(words(&[3, 0, 123]));
++    assert_eq!(
++        &m.send(&submit)[..4],
++        &RESP_ERR_INVALID_PARAMETER.to_le_bytes()
++    );
++}
++
+ #[test]
+ fn answers_fences_once_the_renderer_retires_them() {
+     let state = Arc::new(Mutex::new(FakeState::default()));
+@@ -539,10 +620,24 @@ fn answers_fences_once_the_renderer_retires_them() {
+     assert_eq!(m.frame(1).3, vec![7; 16]);
+ }
+ 
++#[test]
++fn turning_a_scanout_back_on_repaints_the_whole_screen() {
++    let mut m = machine(None);
++    m.resource(1, 4, 2, &[255; 32], DATA + 0x10000);
++    for frame in [1, 3] {
++        m.send_ok(CMD_SET_SCANOUT, &[0, 0, 4, 2, 0, 1]);
++        m.send_ok(CMD_RESOURCE_FLUSH, &[0, 0, 1, 1, 1, 0]);
++        assert_eq!(m.frame(frame), (4, 2, Rect::new(0, 0, 4, 2), vec![255; 32]));
++        m.send_ok(CMD_SET_SCANOUT, &[0; 6]);
++        assert_eq!(m.frame(frame + 1).3, vec![0; 32]);
++    }
++}
++
+ #[test]
+ fn a_reset_forgets_everything() {
+     let mut m = machine(None);
+     m.send_ok(CMD_RESOURCE_CREATE_2D, &[1, format::B8G8R8X8, 4, 4]);
++    m.send_ok(CMD_SET_SCANOUT, &[0, 0, 4, 4, 0, 1]);
+     m.gpu.reset();
+     // A fresh start: the same id is free again.
+     m.gpu.activate(Activation {
+diff --git a/crates/crate-host/src/virgl.rs b/crates/crate-host/src/virgl.rs
+index 6672aa6..5d2758d 100644
+--- a/crates/crate-host/src/virgl.rs
++++ b/crates/crate-host/src/virgl.rs
+@@ -15,9 +15,9 @@
+ //! back end is `CRATE_ANGLE_PLATFORM` (vulkan, metal or default), or ANGLE's
+ //! own `ANGLE_DEFAULT_PLATFORM` when that is set.
+ //!
+-//! Everything here runs on the GPU's thread, which made the renderer:
+-//! virglrenderer calls back into this module for its GL contexts and fences on
+-//! that thread, from inside the calls made to it.
++//! Only the GPU worker calls the renderer. GL-only renderers can wait
++//! for a device fence via virglrenderer's poll descriptor. Callbacks
++//! still run on this worker inside poll.
+ //!
+ //! Venus (`venus_factory`) starts virglrenderer with its Vulkan renderer too,
+ //! in its render server, which a build for iOS runs as a thread. It needs
+@@ -32,7 +32,10 @@
+ use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet, VecDeque};
+ use std::ffi::{CStr, CString, c_char, c_int, c_void};
++use std::os::fd::AsRawFd;
++use std::os::unix::net::UnixDatagram;
+ use std::ptr;
++use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use crate_core::display::Rect;
+@@ -48,6 +51,12 @@ pub fn factory() -> RendererFactory {
+     Box::new(|| Virgl::new(false).map(|v| Box::new(v) as Box<dyn Renderer>))
+ }
+ 
++/// For hosts that will only use OpenGL in this process. Starting without
++/// Venus avoids creating its renderer but precludes adding it later.
++pub fn gl_only_factory() -> RendererFactory {
++    Box::new(|| Virgl::start(false, false).map(|v| Box::new(v) as Box<dyn Renderer>))
++}
++
+ /// The same, with Vulkan through Venus when the host has it.
+ pub fn venus_factory() -> RendererFactory {
+     Box::new(|| Virgl::new(true).map(|v| Box::new(v) as Box<dyn Renderer>))
+@@ -101,6 +110,7 @@ const GL_RGBA: u32 = 0x1908;
+ const GL_UNSIGNED_BYTE: u32 = 0x1401;
+ 
+ // virglrenderer.h
++const VIRGL_RENDERER_THREAD_SYNC: c_int = 2;
+ const VIRGL_RENDERER_USE_GLES: c_int = 1 << 4;
+ const VIRGL_RENDERER_VENUS: c_int = 1 << 6;
+ const VIRGL_RENDERER_RENDER_SERVER: c_int = 1 << 9;
+@@ -265,6 +275,7 @@ functions!(EglFunctions {
+ 
+ functions!(VirglFunctions {
+     virgl_renderer_init: fn(*mut c_void, c_int, *mut Callbacks) -> c_int;
++    virgl_renderer_get_poll_fd: fn() -> c_int;
+     virgl_renderer_poll: fn();
+     virgl_renderer_get_cursor_data: fn(u32, *mut u32, *mut u32) -> *mut c_void;
+     virgl_renderer_resource_create: fn(*mut VirglResourceArgs, *mut libc::iovec, u32) -> c_int;
+@@ -592,12 +603,49 @@ const VIRGL_NAMES: &[&str] = &["libvirglrenderer.so.1"];
+ #[cfg(not(target_vendor = "apple"))]
+ const EGL_NAMES: &[&str] = &["libEGL.so.1"];
+ 
++/// One nonblocking wakeup socket per GL renderer. No extra polling
++/// thread. Only send for work arriving while poll is armed.
++struct FenceEvents {
++    receive: UnixDatagram,
++    kick: Arc<dyn Fn() + Send + Sync>,
++}
++
++impl FenceEvents {
++    fn new() -> Option<Self> {
++        let (receive, send) = UnixDatagram::pair().ok()?;
++        receive.set_nonblocking(true).ok()?;
++        send.set_nonblocking(true).ok()?;
++        Some(Self {
++            receive,
++            kick: Arc::new(move || {
++                let _ = send.send(&[1]);
++            }),
++        })
++    }
++
++    fn wait(&self, fd: c_int, timeout: std::time::Duration) {
++        let fds = [fd, self.receive.as_raw_fd()];
++        let mut p = fds.map(|fd| libc::pollfd {
++            fd,
++            events: libc::POLLIN,
++            revents: 0,
++        });
++        let ms = timeout.as_millis().min(c_int::MAX as u128) as c_int;
++        // SAFETY: two initialized descriptors valid throughout this call.
++        unsafe { libc::poll(p.as_mut_ptr(), 2, ms) };
++        if p[1].revents != 0 {
++            let _ = self.receive.recv(&mut [0]);
++        }
++    }
++}
++
+ /// virglrenderer and the EGL state it runs on.
+ struct Inner {
+     virgl: VirglFunctions,
+     /// With Venus: started with it, and every function it needs there.
+     blobs: Option<BlobFunctions>,
+     functions: GlFunctions,
++    events: Option<FenceEvents>,
+     /// The primary context's framebuffer for reading resources back.
+     framebuffer: u32,
+     /// Boxed: virglrenderer keeps pointers to both.
+@@ -750,13 +798,26 @@ impl Inner {
+         });
+         let cookie = &*gl as *const Gl as *mut c_void;
+         let mut blobs = blobs;
++        // Ring fences have their own polling rules. Only use event-based
++        // notification when the renderer was started without Venus.
++        let mut threaded = !venus && std::env::var_os("CRATE_POLL_FENCES").is_none();
+         let mut flags = VIRGL_RENDERER_USE_GLES;
++        if threaded {
++            flags |= VIRGL_RENDERER_THREAD_SYNC;
++        }
+         if blobs.is_some() {
+             flags |= VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
+         }
+         // SAFETY: the cookie and callbacks are boxed and live as long as the
+         // renderer, which cleans up before dropping them.
+         let mut status = unsafe { (virgl.virgl_renderer_init)(cookie, flags, &mut *callbacks) };
++        if status != 0 && threaded {
++            threaded = false;
++            // SAFETY: same callback lifetime, retry without threaded sync.
++            status = unsafe {
++                (virgl.virgl_renderer_init)(cookie, VIRGL_RENDERER_USE_GLES, &mut *callbacks)
++            };
++        }
+         if status != 0 && blobs.is_some() {
+             warn!("virgl: virgl_renderer_init with Venus failed ({status}); trying without");
+             blobs = None;
+@@ -786,6 +847,7 @@ impl Inner {
+             virgl,
+             blobs: blobs.filter(|_| venus_up),
+             functions,
++            events: threaded.then(FenceEvents::new).flatten(),
+             framebuffer,
+             gl,
+             _callbacks: callbacks,
+@@ -980,6 +1042,20 @@ impl Virgl {
+     /// Venus off must not leave every later one without it. A machine
+     /// without it only has the capability set hidden (`capsets`).
+     pub fn new(venus: bool) -> Result<Self> {
++        Self::start(venus, true)
++    }
++
++    fn start(venus: bool, initialize_venus: bool) -> Result<Self> {
++        #[cfg(target_os = "ios")]
++        if std::env::var("CRATE_GPU_QOS").as_deref() == Ok("initiated") {
++            // SAFETY: this is the dedicated renderer thread.
++            let rc = unsafe {
++                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
++            };
++            if rc != 0 {
++                warn!("GPU QoS request failed: {rc}");
++            }
++        }
+         if lost() {
+             return Err(Error::Unsupported(GPU_LOST.into()));
+         }
+@@ -997,7 +1073,7 @@ impl Virgl {
+                 }
+                 inner
+             }
+-            None => Inner::start(true)?,
++            None => Inner::start(initialize_venus)?,
+         };
+         let venus = venus && inner.blobs.is_some();
+         Ok(Virgl {
+@@ -1029,6 +1105,10 @@ fn status(what: &str, code: c_int) -> RendererResult<()> {
+ }
+ 
+ impl Renderer for Virgl {
++    fn set_qos(&mut self, qos: crate_core::run::WorkerQos) {
++        crate::apply_worker_qos(qos);
++    }
++
+     fn description(&self) -> String {
+         self.inner
+             .as_ref()
+@@ -1121,10 +1201,89 @@ impl Renderer for Virgl {
+         self.inner().create_fence(fence, context, timeline)
+     }
+ 
++    fn fence_kick(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
++        let inner = self.inner.as_ref()?;
++        let events = inner.events.as_ref()?;
++        // SAFETY: the library owns this fd. Re-query after every reset.
++        if lost() || unsafe { (inner.virgl.virgl_renderer_get_poll_fd)() } < 0 {
++            return None;
++        }
++        Some(events.kick.clone())
++    }
++
++    fn wait_fence(&self, timeout: std::time::Duration) {
++        let Some(inner) = self.inner.as_ref() else {
++            return;
++        };
++        if let Some(events) = &inner.events {
++            // SAFETY: the renderer is live, and cannot reset while waiting.
++            let fd = unsafe { (inner.virgl.virgl_renderer_get_poll_fd)() };
++            if fd >= 0 {
++                events.wait(fd, timeout);
++            }
++        }
++    }
++
+     fn poll(&mut self) -> Vec<(Timeline, u64)> {
+         self.inner().poll()
+     }
+ 
++    fn with_gl_frame(&mut self, resource: Option<u32>, show: &mut dyn FnMut() -> bool) -> bool {
++        let inner = self.inner();
++        if lost() {
++            return false;
++        }
++        let mut info = ResourceInfo::default();
++        if let Some(id) = resource {
++            // SAFETY: virglrenderer fills one ResourceInfo for a live resource.
++            let code =
++                unsafe { (inner.virgl.virgl_renderer_resource_get_info)(id as c_int, &mut info) };
++            if code != 0 || info.tex_id == 0 {
++                return false;
++            }
++        }
++        let gl = &inner.gl;
++        let previous = gl.current();
++        if !gl.make_current(gl.primary) {
++            gl.error();
++            return false;
++        }
++        let f = &inner.functions;
++        let accepted = if resource.is_none() {
++            show()
++        } else {
++            // SAFETY: primary owns this FBO and shares the resource's texture.
++            unsafe {
++                (f.glBindFramebuffer)(GL_READ_FRAMEBUFFER, inner.framebuffer);
++                (f.glFramebufferTexture2D)(
++                    GL_READ_FRAMEBUFFER,
++                    GL_COLOR_ATTACHMENT0,
++                    GL_TEXTURE_2D,
++                    info.tex_id,
++                    0,
++                );
++                let ok = (f.glCheckFramebufferStatus)(GL_READ_FRAMEBUFFER)
++                    == GL_FRAMEBUFFER_COMPLETE
++                    && (f.glGetError)() == 0
++                    && show();
++                (f.glFramebufferTexture2D)(
++                    GL_READ_FRAMEBUFFER,
++                    GL_COLOR_ATTACHMENT0,
++                    GL_TEXTURE_2D,
++                    0,
++                    0,
++                );
++                (f.glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
++                if (f.glGetError)() == GL_CONTEXT_LOST {
++                    lose();
++                }
++                ok
++            }
++        };
++        gl.restore(previous);
++        accepted
++    }
++
+     fn read(
+         &mut self,
+         resource: u32,
+@@ -1144,6 +1303,21 @@ impl Renderer for Virgl {
+     }
+ }
+ 
++/// The public virgl_hw.h wire format fixes capability_bits_v2 at byte
++/// 688. Only clear IMPLICIT_MSAA (bit 6), preserving explicit multi-sample
++/// textures, per-format sample masks, shader support and every other cap.
++fn explicit_msaa(id: u32, caps: &mut [u8]) -> bool {
++    if id != CAPSET_VIRGL2 {
++        return false;
++    }
++    let Some(word) = caps.get_mut(688..692) else {
++        return false;
++    };
++    let was_set = word[0] & 0x40 != 0;
++    word[0] &= !0x40;
++    was_set
++}
++
+ /// The renderer's work, which `Virgl` passes on.
+ impl Inner {
+     fn capsets(&self) -> Vec<Capset> {
+@@ -1179,6 +1353,11 @@ impl Inner {
+         }
+         // SAFETY: `out` holds the set's max_size bytes.
+         unsafe { (self.virgl.virgl_renderer_fill_caps)(id, version, out.as_mut_ptr().cast()) };
++        if std::env::var_os("CRATE_VIRGL_EXPLICIT_MSAA").is_some()
++            && explicit_msaa(id, &mut out[..max_size as usize])
++        {
++            info!("virgl: implicit multisample attachments disabled");
++        }
+     }
+ 
+     fn create_context(&mut self, context: u32, name: &[u8]) -> RendererResult<()> {
+@@ -1802,6 +1981,61 @@ mod tests {
+         r.reset();
+     }
+ 
++    #[test]
++    fn explicit_msaa_changes_only_the_requested_capability() {
++        let mut caps = [255u8; 964];
++        assert!(!explicit_msaa(CAPSET_VENUS, &mut caps));
++        assert!(!explicit_msaa(CAPSET_VIRGL, &mut caps));
++        assert!(!explicit_msaa(CAPSET_VIRGL2, &mut caps[..691]));
++        assert!(caps.iter().all(|b| *b == 255));
++        assert!(explicit_msaa(CAPSET_VIRGL2, &mut caps));
++        assert_eq!(caps[688], 0xbf);
++        assert_eq!(caps.iter().filter(|b| **b != 255).count(), 1);
++        assert!(!explicit_msaa(CAPSET_VIRGL2, &mut caps));
++    }
++
++    #[test]
++    fn poll_wakes_for_device_and_work_already_queued() {
++        let events = FenceEvents::new().unwrap();
++        let (receive, send) = UnixDatagram::pair().unwrap();
++        let start = std::time::Instant::now();
++        (events.kick)();
++        events.wait(receive.as_raw_fd(), std::time::Duration::from_secs(2));
++        send.send(&[1]).unwrap();
++        events.wait(receive.as_raw_fd(), std::time::Duration::from_secs(2));
++        assert!(start.elapsed() < std::time::Duration::from_secs(1));
++    }
++
++    #[test]
++    #[ignore]
++    fn gl_only_wakes_for_a_real_fence() {
++        let mut r = Virgl::start(false, false).expect("virglrenderer");
++        for id in 1..=3 {
++            r.create_fence(id, 0, Timeline::Device).unwrap();
++            let start = std::time::Instant::now();
++            if r.fence_kick().is_some() {
++                eprintln!("poll fd enabled");
++                r.wait_fence(std::time::Duration::from_secs(2));
++            } else {
++                eprintln!("no poll fd: testing fallback");
++            }
++            while !r.poll().contains(&(Timeline::Device, id)) {
++                assert!(start.elapsed() < std::time::Duration::from_secs(2));
++                std::thread::sleep(std::time::Duration::from_micros(500));
++            }
++            r.reset();
++        }
++    }
++
++    #[test]
++    #[ignore]
++    fn gl_only_skips_venus_initialization() {
++        // Run in a fresh process: the renderer lives for the entire process.
++        let first = Virgl::start(false, false).expect("virglrenderer");
++        assert!(first.inner.as_ref().unwrap().blobs.is_none());
++        assert!(first.capsets().iter().all(|c| c.id != CAPSET_VENUS));
++    }
++
+     #[test]
+     #[ignore]
+     fn a_machine_without_venus_leaves_it_to_the_next() {

@@ -57,6 +57,7 @@ targets:
         # Built-in StikJIT's pairing file lives in Documents/StikJIT, where
         # idevice_pair and Finder can put it as well as Settings' importer.
         UIFileSharingEnabled: true
+        CADisableMinimumFrameDurationOnPhone: true
         LSSupportsOpeningDocumentsInPlace: true
         # The JIT helper finds the iPhone's Remote Pairing service over Bonjour
         # when LocalDevVPN's usual address doesn't answer.

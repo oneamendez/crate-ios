@@ -12,7 +12,7 @@ down to the Rust libraries.
 
 | Piece | Version | License | From | How |
 | --- | --- | --- | --- | --- |
-| [crate](https://github.com/oneamendez/crate) | v0.2.0 | MPL-2.0 | its release, attested | `fetch-crate.sh`, or `build-crate.sh` from a checkout |
+| [crate](https://github.com/oneamendez/crate) | v0.2.0 | MPL-2.0 | [cca0da3](https://github.com/oneamendez/crate/commit/cca0da32f559fbfa5adecc09635279d920f5db5a) | `fetch-crate.sh` applies the patches and builds from source |
 | [StikJIT](https://github.com/StikDebug/StikJIT) | 2.0.1 | MPL-2.0 | its release's framework | `fetch-stikjit.sh` |
 | [idevice](https://github.com/jkcoxson/idevice) | 0.1.68 | MIT | its source | `build-idevice.sh`, one patch |
 | [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) | 1.18.0 | MIT | Swift package | Xcode |
@@ -64,7 +64,18 @@ crate works with these, but doesn't carry them:
 
 ## The patches
 
-In `Scripts/patches/`, each with a header saying what it changes and why:
+The [engine patches](../Scripts/patches/crate) are grouped by subsystem.
+Apply them together to the pinned source. `Scripts/fetch-crate.sh --check`
+tests the full set without building the framework.
+
+- `jit.patch` covers translation caching, interrupt delivery and bounded WFE waits.
+- `io.patch` covers block workers, scatter/gather transfers, disk discard and virtio-net offloads.
+- `memory.patch` covers page reporting, ballooning and optional virtio-mem.
+- `scanout.patch` covers shared GLES frames, guest refresh rates and GPU worker wakeups.
+- `scheduling.patch` supplies the host worker priority controls.
+- `api.patch` connects these changes to the board, C API and command-line runner.
+
+The other patches in `Scripts/patches/` apply to the supporting libraries.
 
 - `idevice-pairable-host.patch`: lets crate advertise itself as a computer the
   iPhone pairs with, for Set Up JIT's on-device pairing.

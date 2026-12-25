@@ -1,0 +1,1083 @@
+diff --git a/crates/crate-ffi/src/config.rs b/crates/crate-ffi/src/config.rs
+index 0d77236..a3938b8 100644
+--- a/crates/crate-ffi/src/config.rs
++++ b/crates/crate-ffi/src/config.rs
+@@ -82,6 +82,9 @@ pub struct Config {
+     pub(crate) backend: Backend,
+     pub(crate) cpus: usize,
+     pub(crate) memory: u64,
++    pub(crate) balloon: bool,
++    pub(crate) dynamic_memory: u64,
++    pub(crate) dynamic_memory_initial: u64,
+     pub(crate) jit_region: Option<AppRegion>,
+     pub(crate) jit_size: Option<usize>,
+     pub(crate) kernel: Option<PathBuf>,
+@@ -175,6 +178,9 @@ pub unsafe extern "C" fn crate_config_new(machine: *const c_char) -> *mut Config
+         backend: Backend::Auto,
+         cpus: 1,
+         memory: 1 << 30,
++        balloon: false,
++        dynamic_memory: 0,
++        dynamic_memory_initial: 0,
+         jit_region: None,
+         jit_size: None,
+         kernel: None,
+@@ -274,6 +280,68 @@ pub unsafe extern "C" fn crate_config_set_memory(config: *mut Config, bytes: u64
+     }
+ }
+ 
++/// Offer the guest a memory balloon.
++///
++/// # Safety
++///
++/// As for `crate_config_free`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn crate_config_set_balloon(config: *mut Config, enabled: bool) -> Status {
++    // SAFETY: the caller's contract.
++    unsafe {
++        with(config, |c| {
++            c.balloon = enabled;
++            Status::Ok
++        })
++    }
++}
++
++/// Configure an optional virtio-mem region above boot RAM.
++///
++/// # Safety
++///
++/// As for `crate_config_free`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn crate_config_set_dynamic_memory(
++    config: *mut Config,
++    max_bytes: u64,
++    initial_bytes: u64,
++) -> Status {
++    // SAFETY: the caller's contract.
++    unsafe {
++        with(config, |c| {
++            if max_bytes == 0 {
++                if initial_bytes != 0 {
++                    return fail(
++                        Status::InvalidArgument,
++                        "initial dynamic memory must be 0 when max_bytes is 0",
++                    );
++                }
++                c.dynamic_memory = 0;
++                c.dynamic_memory_initial = 0;
++                return Status::Ok;
++            }
++            if max_bytes % (128 << 20) != 0 {
++                return fail(
++                    Status::InvalidArgument,
++                    format!(
++                        "{max_bytes} bytes of dynamic memory; virtio-mem takes a multiple of 128 MiB"
++                    ),
++                );
++            }
++            if initial_bytes > max_bytes || initial_bytes % (2 << 20) != 0 {
++                return fail(
++                    Status::InvalidArgument,
++                    "initial dynamic memory must be a multiple of 2 MiB and <= max_bytes",
++                );
++            }
++            c.dynamic_memory = max_bytes;
++            c.dynamic_memory_initial = initial_bytes;
++            Status::Ok
++        })
++    }
++}
++
+ /// `crate_config_set_jit_region`.
+ ///
+ /// # Safety
+@@ -429,9 +497,6 @@ pub unsafe extern "C" fn crate_config_add_disk(
+             if flags & DISK_FULL_FLUSH != 0 && flags & DISK_NO_FLUSH != 0 {
+                 return fail(Status::InvalidArgument, "FULL_FLUSH and NO_FLUSH together");
+             }
+-            if flags & DISK_DISCARD != 0 {
+-                return fail(Status::Unsupported, "disks cannot discard yet");
+-            }
+             match path_arg(path, "disk path") {
+                 Ok(path) => {
+                     c.disks.push(Disk { path, flags });
+@@ -678,6 +743,44 @@ mod tests {
+         unsafe {
+             assert!(crate_config_new(c"pc".as_ptr()).is_null());
+             let c = new();
++            assert!(!(*c).balloon);
++            assert_eq!(crate_config_set_balloon(c, true), Status::Ok);
++            assert!((*c).balloon);
++            assert_eq!(
++                crate_config_set_balloon(std::ptr::null_mut(), false),
++                Status::InvalidArgument
++            );
++            assert_eq!(
++                crate::machine::crate_machine_set_balloon_target(std::ptr::null_mut(), 0),
++                Status::InvalidArgument
++            );
++            assert_eq!(
++                crate::machine::crate_machine_balloon_actual(std::ptr::null()),
++                0
++            );
++            assert_eq!(
++                crate_config_set_dynamic_memory(c, 64 << 20, 0),
++                Status::InvalidArgument
++            );
++            assert_eq!(
++                crate_config_set_dynamic_memory(c, 128 << 20, 129 << 20),
++                Status::InvalidArgument
++            );
++            assert_eq!(
++                crate_config_set_dynamic_memory(c, 128 << 20, 128 << 20),
++                Status::Ok
++            );
++            assert_eq!((*c).dynamic_memory, 128 << 20);
++            assert_eq!((*c).dynamic_memory_initial, 128 << 20);
++            assert_eq!(
++                crate::machine::crate_machine_set_memory_target(std::ptr::null_mut(), 0),
++                Status::InvalidArgument
++            );
++            assert_eq!(
++                crate::machine::crate_machine_memory_plugged(std::ptr::null()),
++                0
++            );
++            assert_eq!(crate_config_set_dynamic_memory(c, 0, 0), Status::Ok);
+             assert_eq!(crate_config_set_cpus(c, 0), Status::InvalidArgument);
+             assert_eq!(crate_config_set_cpus(c, 4), Status::Ok);
+             assert_eq!(
+diff --git a/crates/crate-ffi/src/display.rs b/crates/crate-ffi/src/display.rs
+index bbebb50..88adc72 100644
+--- a/crates/crate-ffi/src/display.rs
++++ b/crates/crate-ffi/src/display.rs
+@@ -11,7 +11,7 @@ use std::path::PathBuf;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+-use crate_core::display::{DisplayControl, DisplaySink, Frame, Mode};
++use crate_core::display::{DisplayControl, DisplaySink, Frame, GlFrame, Mode};
+ use crate_devices::virtio::gpu::edid::MAX_MODES;
+ use crate_virt::{DEFAULT_MODES, DisplayConfig, VirtMachine};
+ use crate_vnc::VncServer;
+@@ -38,12 +38,29 @@ pub struct CFrame {
+ 
+ pub type FrameFn = unsafe extern "C" fn(*mut c_void, u32, *const CFrame);
+ 
++#[repr(C)]
++pub struct CGlFrame {
++    x: u32,
++    y: u32,
++    width: u32,
++    height: u32,
++    cursor_x: i32,
++    cursor_y: i32,
++    cursor_width: u32,
++    cursor_height: u32,
++    cursor_rgba: *const u8,
++    cursor_only: bool,
++}
++
++pub type GlFrameFn = unsafe extern "C" fn(*mut c_void, u32, *const CGlFrame) -> bool;
++
+ /// `crate_display_callbacks`.
+ #[repr(C)]
+ pub struct DisplayCallbacks {
+     size: usize,
+     context: *mut c_void,
+     frame: Option<FrameFn>,
++    gl_frame: Option<GlFrameFn>,
+ }
+ 
+ /// `crate_display_mode`.
+@@ -59,6 +76,7 @@ pub(crate) enum Gpu {
+     TwoD,
+     Virgl,
+     Venus,
++    VirglOnly,
+ }
+ 
+ pub(crate) enum VncAddress {
+@@ -71,6 +89,7 @@ pub(crate) struct Display {
+     gpu: Gpu,
+     context: Context,
+     frame: Option<FrameFn>,
++    gl_frame: Option<GlFrameFn>,
+     modes: Vec<Mode>,
+     vnc: Vec<VncAddress>,
+ }
+@@ -81,6 +100,7 @@ pub(crate) struct AppDisplay {
+     index: u32,
+     context: Context,
+     frame: Option<FrameFn>,
++    gl_frame: Option<GlFrameFn>,
+     active: AtomicBool,
+     vnc: Option<Arc<VncServer>>,
+     addresses: Vec<VncAddress>,
+@@ -92,6 +112,45 @@ impl DisplaySink for AppDisplay {
+             || self.vnc.as_ref().is_some_and(|v| v.active())
+     }
+ 
++    fn wants_gl(&self) -> bool {
++        self.gl_frame.is_some()
++            && self.active.load(Ordering::Acquire)
++            && !self.vnc.as_ref().is_some_and(|v| v.active())
++    }
++
++    fn gl_frame(&self, frame: Option<&GlFrame>) -> bool {
++        let Some(callback) = self.gl_frame else {
++            return false;
++        };
++        let c = frame.map(|f| {
++            let (cx, cy, cw, ch, data) = f.cursor.unwrap_or_default();
++            CGlFrame {
++                x: f.source.x,
++                y: f.source.y,
++                width: f.source.width,
++                height: f.source.height,
++                cursor_x: cx,
++                cursor_y: cy,
++                cursor_width: cw,
++                cursor_height: ch,
++                cursor_rgba: if data.is_empty() {
++                    std::ptr::null()
++                } else {
++                    data.as_ptr()
++                },
++                cursor_only: f.cursor_only,
++            }
++        });
++        // SAFETY: both the frame and borrowed cursor are valid during the callback.
++        unsafe {
++            callback(
++                self.context.get(),
++                self.index,
++                c.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
++            )
++        }
++    }
++
+     fn frame(&self, frame: &Frame) {
+         if let Some(vnc) = &self.vnc {
+             if vnc.active() {
+@@ -142,6 +201,7 @@ pub(crate) fn build(config: &Config) -> (Vec<Arc<AppDisplay>>, Vec<DisplayConfig
+             index: index as u32,
+             context: d.context,
+             frame: d.frame,
++            gl_frame: d.gl_frame,
+             active: AtomicBool::new(false),
+             vnc,
+             addresses: d
+@@ -158,6 +218,7 @@ pub(crate) fn build(config: &Config) -> (Vec<Arc<AppDisplay>>, Vec<DisplayConfig
+             sink: sink.clone(),
+             renderer: match d.gpu {
+                 Gpu::TwoD => None,
++                Gpu::VirglOnly => Some(crate_host::virgl::gl_only_factory()),
+                 Gpu::Virgl => Some(crate_host::virgl::factory()),
+                 Gpu::Venus => Some(crate_host::virgl::venus_factory()),
+             },
+@@ -250,12 +311,14 @@ pub unsafe extern "C" fn crate_config_add_display(
+                 0 => Gpu::TwoD,
+                 1 => Gpu::Virgl,
+                 2 => Gpu::Venus,
++                3 => Gpu::VirglOnly,
+                 _ => return fail(Status::InvalidArgument, format!("no GPU kind {gpu}")),
+             };
+             let mut display = Display {
+                 gpu,
+                 context: Context(std::ptr::null_mut()),
+                 frame: None,
++                gl_frame: None,
+                 modes: DEFAULT_MODES.to_vec(),
+                 vnc: Vec::new(),
+             };
+@@ -269,6 +332,9 @@ pub unsafe extern "C" fn crate_config_add_display(
+                 if size >= offset_of!(DisplayCallbacks, frame) + size_of::<usize>() {
+                     display.frame = (*callbacks).frame;
+                 }
++                if size >= offset_of!(DisplayCallbacks, gl_frame) + size_of::<usize>() {
++                    display.gl_frame = (*callbacks).gl_frame;
++                }
+             }
+             c.displays.push(display);
+             if let Some(index) = index.as_mut() {
+@@ -411,6 +477,53 @@ pub unsafe extern "C" fn crate_display_set_active(
+     });
+ }
+ 
++/// Request a repaint after a coalesced frame or an asynchronous failure.
++///
++/// # Safety
++///
++/// `machine` is NULL or a live machine.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn crate_display_refresh(machine: *mut Machine, display: u32) {
++    // SAFETY: the caller's contract.
++    let Some(m) = (unsafe { machine.as_ref() }) else {
++        return;
++    };
++    guarded(|| {
++        if let Some(control) = m.virt.display(display as usize) {
++            control.refresh();
++        }
++        Status::Ok
++    });
++}
++
++/// Select the preferred EDID refresh. Existing clients default to 60 Hz.
++///
++/// # Safety
++/// The machine must be NULL or a live machine.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn crate_display_set_refresh(
++    machine: *mut Machine,
++    display: u32,
++    hz: u32,
++) -> Status {
++    // SAFETY: the caller's contract.
++    let Some(m) = (unsafe { machine.as_ref() }) else {
++        return fail(Status::InvalidArgument, "the machine is NULL");
++    };
++    guarded(|| {
++        if !matches!(hz, 30 | 60 | 120) {
++            return fail(Status::InvalidArgument, "expected 30, 60 or 120 Hz");
++        }
++        match m.virt.display(display as usize) {
++            Some(control) => {
++                control.set_refresh_hz(hz);
++                Status::Ok
++            }
++            None => fail(Status::InvalidArgument, format!("no display {display}")),
++        }
++    })
++}
++
+ /// `crate_display_set_modes`.
+ ///
+ /// # Safety
+@@ -504,7 +617,7 @@ mod tests {
+             let c = crate_config_new(c"virt".as_ptr());
+             let mut index = 9;
+             assert_eq!(
+-                crate_config_add_display(c, 3, std::ptr::null(), &mut index),
++                crate_config_add_display(c, 4, std::ptr::null(), &mut index),
+                 Status::InvalidArgument
+             );
+             assert_eq!(
+@@ -554,6 +667,11 @@ mod tests {
+             assert_eq!(config.displays[0].modes[1], Mode::new(1280, 960));
+             assert_eq!(config.displays[0].vnc.len(), 2);
+             assert_eq!(config.input, 3);
++            assert_eq!(
++                crate_config_add_display(c, 3, std::ptr::null(), &mut index),
++                Status::Ok
++            );
++            assert_eq!((&(*c).displays)[1].gpu, Gpu::VirglOnly);
+             crate_config_free(c);
+         }
+     }
+diff --git a/crates/crate-ffi/src/machine.rs b/crates/crate-ffi/src/machine.rs
+index 7a5550e..72061b5 100644
+--- a/crates/crate-ffi/src/machine.rs
++++ b/crates/crate-ffi/src/machine.rs
+@@ -21,7 +21,7 @@ use crate_jit::backend::Jit;
+ use crate_virt::{ConsoleConfig, InputConfig, NetworkConfig, VirtConfig, VirtMachine};
+ 
+ use crate::config::{
+-    Backend, Config, DISK_FULL_FLUSH, DISK_NO_FLUSH, DISK_READ_ONLY, StateCallback,
++    Backend, Config, DISK_DISCARD, DISK_FULL_FLUSH, DISK_NO_FLUSH, DISK_READ_ONLY, StateCallback,
+ };
+ use crate::display::{self, AppDisplay};
+ use crate::{Status, fail, fail_with, guarded, panic_message};
+@@ -183,7 +183,8 @@ fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status>
+             Flush::Data
+         };
+         let file = FileDisk::open_with(&disk.path, disk.flags & DISK_READ_ONLY != 0, flush)
+-            .map_err(fail_with)?;
++            .map_err(fail_with)?
++            .with_discard(disk.flags & DISK_DISCARD != 0);
+         disks.push(Arc::new(file));
+     }
+     let mut networks = Vec::new();
+@@ -224,6 +225,9 @@ fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status>
+     let virt = VirtMachine::new(VirtConfig {
+         cpus: config.cpus,
+         memory: config.memory,
++        balloon: config.balloon,
++        dynamic_memory: config.dynamic_memory,
++        dynamic_memory_initial: config.dynamic_memory_initial,
+         kernel,
+         raw_kernel: false,
+         initrd: config.initrd.clone(),
+@@ -365,6 +369,26 @@ pub unsafe extern "C" fn crate_machine_start(machine: *mut Machine) -> Status {
+     })
+ }
+ 
++/// Update the scheduling hint for the machine's JIT and renderer workers.
++///
++/// # Safety
++/// The machine is NULL or a live machine.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn crate_machine_set_worker_qos(machine: *mut Machine, qos: u32) -> Status {
++    // SAFETY: the caller's contract.
++    let m = match unsafe { machine_ref(machine) } {
++        Ok(m) => m,
++        Err(status) => return status,
++    };
++    let Some(qos) = crate_core::run::WorkerQos::from_code(qos) else {
++        return fail(Status::InvalidArgument, "invalid worker QoS");
++    };
++    guarded(|| {
++        m.virt.set_worker_qos(qos);
++        Status::Ok
++    })
++}
++
+ /// `crate_machine_pause`: not yet.
+ ///
+ /// # Safety
+@@ -410,6 +434,97 @@ pub unsafe extern "C" fn crate_machine_request_shutdown(machine: *mut Machine) -
+     }
+ }
+ 
++/// Request an absolute balloon size, in bytes.
++///
++/// # Safety
++///
++/// `machine` is NULL or a live machine.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn crate_machine_set_balloon_target(
++    machine: *mut Machine,
++    bytes: u64,
++) -> Status {
++    guarded(|| {
++        // SAFETY: the caller's contract.
++        let m = match unsafe { machine_ref(machine) } {
++            Ok(m) => m,
++            Err(status) => return status,
++        };
++        let Some(balloon) = m.virt.balloon() else {
++            return fail(Status::Unsupported, "machine has no memory balloon");
++        };
++        if bytes
++            > m.virt
++                .board()
++                .memory
++                .regions()
++                .iter()
++                .map(|r| r.size())
++                .sum::<u64>()
++        {
++            return fail(Status::InvalidArgument, "balloon target exceeds guest RAM");
++        }
++        balloon.set_target_bytes(bytes);
++        Status::Ok
++    })
++}
++
++/// Guest-reported inflation in bytes, independent of host reclamation.
++///
++/// # Safety
++///
++/// `machine` is NULL or a live machine.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn crate_machine_balloon_actual(machine: *const Machine) -> u64 {
++    // SAFETY: the caller's contract.
++    unsafe { machine.as_ref() }
++        .and_then(|m| m.virt.balloon())
++        .map_or(0, |b| u64::from(b.actual_pages()) << 12)
++}
++
++/// Request a target size for virtio-mem, rounded down to 2 MiB.
++///
++/// # Safety
++///
++/// `machine` is NULL or a live machine.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn crate_machine_set_memory_target(
++    machine: *mut Machine,
++    bytes: u64,
++) -> Status {
++    guarded(|| {
++        // SAFETY: the caller's contract.
++        let m = match unsafe { machine_ref(machine) } {
++            Ok(m) => m,
++            Err(status) => return status,
++        };
++        let Some(mem) = m.virt.dynamic_memory() else {
++            return fail(Status::Unsupported, "machine has no virtio-mem device");
++        };
++        if bytes > mem.region_size() {
++            return fail(
++                Status::InvalidArgument,
++                "memory target exceeds dynamic memory region",
++            );
++        }
++        mem.set_requested_bytes(bytes);
++        Status::Ok
++    })
++}
++
++/// Bytes currently plugged by the guest's virtio-mem driver, or 0.
++///
++/// # Safety
++///
++/// `machine` is NULL or a live machine.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn crate_machine_memory_plugged(machine: *const Machine) -> u64 {
++    // SAFETY: the caller's contract.
++    unsafe { machine.as_ref() }
++        .and_then(|m| m.virt.dynamic_memory())
++        .map_or(0, |m| m.plugged_bytes())
++}
++
+ /// `crate_machine_kill`.
+ ///
+ /// # Safety
+@@ -514,6 +629,7 @@ pub unsafe extern "C" fn crate_machine_free(machine: *mut Machine) {
+     }
+     *RUNNING.lock().unwrap() = None;
+     drop(m);
++    crate_host::ram::release_allocator_memory();
+     EXISTS.store(false, Ordering::Release);
+ }
+ 
+diff --git a/crates/crate-virt/src/lib.rs b/crates/crate-virt/src/lib.rs
+index c5322bb..9ab0d72 100644
+--- a/crates/crate-virt/src/lib.rs
++++ b/crates/crate-virt/src/lib.rs
+@@ -28,9 +28,13 @@ use crate_core::run::{RunControl, StopReason};
+ use crate_core::window::HostWindow;
+ use crate_core::{Error, Result, debug};
+ use crate_devices::gicv3::{self, GicV3};
++use crate_devices::virtio::balloon::{Balloon, BalloonControl};
+ use crate_devices::virtio::console::{Console, ConsoleInput};
+ use crate_devices::virtio::gpu::{Gpu, GpuConfig, GpuControl};
+ use crate_devices::virtio::input::{Input, InputKind, Inputs};
++use crate_devices::virtio::mem::{
++    BLOCK_SIZE as MEM_BLOCK_SIZE, MemControl, REGION_ALIGN, VirtioMem,
++};
+ use crate_devices::virtio::mmio::VirtioMmio;
+ use crate_devices::virtio::{VirtioDevice, block::Block, net::Net};
+ use crate_devices::{pl011, pl011::Pl011, pl031, pl031::Pl031};
+@@ -99,6 +103,13 @@ pub struct VirtConfig {
+     pub cpus: usize,
+     /// Bytes of RAM, a multiple of 2 MiB.
+     pub memory: u64,
++    /// Offer a virtio memory balloon with free-page reporting.
++    pub balloon: bool,
++    /// Maximum hotpluggable memory offered via virtio-mem (0 = disabled;
++    /// must be a multiple of 128 MiB when non-zero).
++    pub dynamic_memory: u64,
++    /// Initial requested size for virtio-mem (multiple of 2 MiB, <= dynamic_memory).
++    pub dynamic_memory_initial: u64,
+     pub kernel: PathBuf,
+     /// Load the kernel as a raw, position-independent binary at 2 MiB into RAM
+     /// rather than parsing it as a Linux Image (for bare-metal payloads such as
+@@ -123,10 +134,13 @@ enum ConsoleHandle {
+ pub struct VirtMachine {
+     board: Board,
+     consoles: Vec<ConsoleHandle>,
++    balloon: Option<BalloonControl>,
++    dynamic_memory: Option<MemControl>,
+     displays: Vec<GpuControl>,
+     input: Arc<Inputs>,
+     dtb: Vec<u8>,
+     _ram: Arc<dyn RamBlock>,
++    _dyn_ram: Option<Arc<dyn RamBlock>>,
+ }
+ 
+ impl VirtMachine {
+@@ -168,7 +182,42 @@ impl VirtMachine {
+         if serials > 1 {
+             return Err(Error::InvalidArgument("virt has one serial port".into()));
+         }
++        let dyn_mem_addr = (RAM_BASE + config.memory).next_multiple_of(512 << 20);
++        if config.dynamic_memory > 0 {
++            if config.dynamic_memory % REGION_ALIGN != 0 {
++                return Err(Error::InvalidArgument(format!(
++                    "{} bytes of dynamic memory; virtio-mem requires a multiple of {} MiB",
++                    config.dynamic_memory,
++                    REGION_ALIGN >> 20
++                )));
++            }
++            if config.dynamic_memory_initial > config.dynamic_memory
++                || config.dynamic_memory_initial % MEM_BLOCK_SIZE != 0
++            {
++                return Err(Error::InvalidArgument(format!(
++                    "{} bytes initial dynamic memory; must be a multiple of {} MiB and <= {} MiB",
++                    config.dynamic_memory_initial,
++                    MEM_BLOCK_SIZE >> 20,
++                    config.dynamic_memory >> 20
++                )));
++            }
++            let limit = if venus == 1 {
++                GPU_WINDOW_BASE
++            } else {
++                64 << 30
++            };
++            if dyn_mem_addr
++                .checked_add(config.dynamic_memory)
++                .is_none_or(|end| end > limit)
++            {
++                return Err(Error::InvalidArgument(
++                    "dynamic memory region does not fit below guest address limit".into(),
++                ));
++            }
++        }
+         let slots = config.disks.len()
++            + config.balloon as usize
++            + (config.dynamic_memory > 0) as usize
+             + config.networks.len()
+             + config.displays.len()
+             + config.input.keyboard as usize
+@@ -213,11 +262,18 @@ impl VirtMachine {
+         )?;
+ 
+         let ram: Arc<dyn RamBlock> = Arc::new(AnonymousRam::new(config.memory as usize)?);
++        let dyn_ram: Option<Arc<dyn RamBlock>> = (config.dynamic_memory > 0)
++            .then(|| AnonymousRam::new(config.dynamic_memory as usize).map(|r| Arc::new(r) as _))
++            .transpose()?;
++        let mut regions = vec![(RAM_BASE, ram.clone())];
++        if let Some(block) = &dyn_ram {
++            regions.push((dyn_mem_addr, block.clone()));
++        }
+         let window = (venus == 1)
+             .then(|| HostWindow::new(GPU_WINDOW_BASE, GPU_WINDOW_SIZE))
+             .transpose()?;
+         let memory = Arc::new(GuestMemory::with_windows(
+-            vec![(RAM_BASE, ram.clone())],
++            regions,
+             window.iter().cloned().collect(),
+         )?);
+         let load = |addr: u64, data: &[u8]| {
+@@ -315,6 +371,21 @@ impl VirtMachine {
+             tablet = Some(device.sender());
+             devices.push(Box::new(device));
+         }
++        // Append optional devices to keep the older slots and IRQs stable.
++        let balloon = config.balloon.then(|| {
++            let (device, control) = Balloon::new(crate_host::ram::host_page_size());
++            devices.push(Box::new(device));
++            control
++        });
++        let dynamic_memory = (config.dynamic_memory > 0).then(|| {
++            let (device, control) = VirtioMem::new(
++                dyn_mem_addr,
++                config.dynamic_memory,
++                config.dynamic_memory_initial,
++            );
++            devices.push(Box::new(device));
++            control
++        });
+         let virtio_count = devices.len();
+         for (slot, device) in devices.into_iter().enumerate() {
+             let irq = IrqLine::new(lines.clone(), VIRTIO_SPI_BASE + slot as u32);
+@@ -364,14 +435,25 @@ impl VirtMachine {
+         };
+         Ok(VirtMachine {
+             board,
++            balloon,
++            dynamic_memory,
+             consoles,
+             displays,
+             input: Arc::new(Inputs::new(keyboard, tablet)),
+             dtb,
+             _ram: ram,
++            _dyn_ram: dyn_ram,
+         })
+     }
+ 
++    pub fn balloon(&self) -> Option<&BalloonControl> {
++        self.balloon.as_ref()
++    }
++
++    pub fn dynamic_memory(&self) -> Option<&MemControl> {
++        self.dynamic_memory.as_ref()
++    }
++
+     pub fn board(&self) -> &Board {
+         &self.board
+     }
+@@ -390,6 +472,14 @@ impl VirtMachine {
+         self.board.run.stop(StopReason::Killed);
+     }
+ 
++    /// Each worker applies its own scheduling hint. Sleeping vCPUs need no wake.
++    pub fn set_worker_qos(&self, qos: crate_core::run::WorkerQos) {
++        self.board.run.set_qos(qos);
++        for display in &self.displays {
++            display.set_qos(qos);
++        }
++    }
++
+     /// Display `index`'s controls, in the order the config listed them.
+     pub fn display(&self, index: usize) -> Option<&GpuControl> {
+         self.displays.get(index)
+@@ -679,6 +769,9 @@ mod tests {
+             initrd: None,
+             cmdline: String::new(),
+             disks: Vec::new(),
++            balloon: false,
++            dynamic_memory: 0,
++            dynamic_memory_initial: 0,
+             networks: Vec::new(),
+             consoles: Vec::new(),
+             displays: Vec::new(),
+@@ -697,4 +790,58 @@ mod tests {
+             "no kernel file"
+         );
+     }
++
++    #[test]
++    fn dynamic_memory_region_aligns_above_boot_ram_and_stays_out_of_dt() {
++        let kernel =
++            std::env::temp_dir().join(format!("crate-virt-dynmem-{}.bin", std::process::id()));
++        std::fs::write(&kernel, [0u8; 64]).unwrap();
++        let boot_ram = (1 << 30) + (2 << 20); // 1026 MiB -> rounds up to 0xa000_0000
++        let dyn_size = 256 << 20;
++        let dyn_init = 128 << 20;
++        let cfg = VirtConfig {
++            raw_kernel: true,
++            cpus: 1,
++            memory: boot_ram,
++            kernel: kernel.clone(),
++            initrd: None,
++            cmdline: "console=ttyAMA0".into(),
++            disks: Vec::new(),
++            balloon: false,
++            dynamic_memory: dyn_size,
++            dynamic_memory_initial: dyn_init,
++            networks: Vec::new(),
++            consoles: Vec::new(),
++            displays: Vec::new(),
++            input: InputConfig::default(),
++        };
++        let vm = VirtMachine::new(cfg).unwrap();
++        let _ = std::fs::remove_file(&kernel);
++        let ctrl = vm.dynamic_memory().expect("dynamic memory control");
++        assert_eq!(ctrl.region_size(), dyn_size);
++        assert_eq!(ctrl.requested_bytes(), dyn_init);
++        assert_eq!(ctrl.plugged_bytes(), 0);
++        // Boot RAM ends at 0x8020_0000; 512 MiB alignment puts virtio-mem at 0xa000_0000.
++        assert!(vm.board().memory.read_u64(0xa000_0000 - 8).is_err());
++        assert!(vm.board().memory.read_u64(0xa000_0000).is_ok());
++        assert!(
++            vm.board()
++                .memory
++                .read_u64(0xa000_0000 + dyn_size - 8)
++                .is_ok()
++        );
++        assert!(vm.board().memory.read_u64(0xa000_0000 + dyn_size).is_err());
++        let root = fdt::parse(vm.device_tree()).unwrap();
++        let memory = root.find("/memory@40000000").unwrap();
++        assert_eq!(
++            memory.cells("reg"),
++            Some(vec![0, RAM_BASE as u32, 0, boot_ram as u32])
++        );
++        let virtio: Vec<_> = root
++            .children
++            .iter()
++            .filter(|c| c.name.starts_with("virtio_mmio@"))
++            .collect();
++        assert_eq!(virtio.len(), 1);
++    }
+ }
+diff --git a/include/crate.h b/include/crate.h
+index 00d687b..5e0b5ac 100644
+--- a/include/crate.h
++++ b/include/crate.h
+@@ -98,6 +98,17 @@ crate_status crate_config_set_cpus(crate_config *config, uint32_t count);
+ /* A multiple of 2 MiB, from 64 MiB up to 63 GiB on virt. */
+ crate_status crate_config_set_memory(crate_config *config, uint64_t bytes);
+ 
++/* Offer a virtio memory balloon and free-page reporting (off by default).
++   Guests without a driver continue to use all configured RAM. */
++crate_status crate_config_set_balloon(crate_config *config, bool enabled);
++
++/* Offer a virtio-mem dynamic memory region above boot RAM (off by default:
++   max_bytes == 0). max_bytes must be a multiple of 128 MiB; initial_bytes
++   must be a multiple of 2 MiB and <= max_bytes. Guests with virtio_mem
++   hotplug up to initial_bytes and unplug 2 MiB contiguous blocks on demand. */
++crate_status crate_config_set_dynamic_memory(crate_config *config, uint64_t max_bytes,
++                                             uint64_t initial_bytes);
++
+ /* Executable memory for the translator.
+  *
+  * On a Mac or Linux crate gets its own by default: a region mapped twice (once
+@@ -144,8 +155,7 @@ crate_status crate_config_set_cmdline(crate_config *config, const char *cmdline)
+ #define CRATE_DISK_NO_FLUSH (1u << 2)
+ 
+ /* The guest may discard blocks it no longer uses, and the file gives that space
+-   back to the host (a sparse file's hole). Not implemented yet:
+-   CRATE_ERR_UNSUPPORTED. */
++   back to the host where supported (a sparse file's hole). */
+ #define CRATE_DISK_DISCARD (1u << 3)
+ 
+ /* A virtio block device on a raw image file. Disks appear to the guest in the
+@@ -226,6 +236,8 @@ typedef enum crate_gpu {
+                         names) start; virgl alone, with a log message, where they
+                         do not. One display at most, and RAM up to 55 GiB. A
+                         draft: this may change in 0.x. */
++    CRATE_GPU_VIRGL_ONLY, /* Skip Venus initialization on first use. A later
++                             machine cannot enable Venus until process restart. */
+ } crate_gpu;
+ 
+ /* virgl loads virglrenderer and EGL when the machine is created rather than
+@@ -237,9 +249,9 @@ typedef enum crate_gpu {
+    ANGLE runs on Vulkan (CRATE_ANGLE_PLATFORM=metal or default to change it),
+    which gives the guest OpenGL ES 3.1.
+ 
+-   virglrenderer starts once a process, with Venus whenever it can, whatever
+-   the first machine with 3D asks: a machine with CRATE_GPU_VIRGL only has
+-   Venus hidden from its guest, and a later one can still have it. */
++   virglrenderer starts once per process. CRATE_GPU_VIRGL keeps Venus
++   available for later machines while hiding it from the guest.
++   CRATE_GPU_VIRGL_ONLY skips that preparation on a fresh process. */
+ 
+ typedef struct crate_frame {
+     uint32_t width;
+@@ -254,12 +266,26 @@ typedef struct crate_frame {
+     uint32_t dirty_height;
+ } crate_frame;
+ 
++typedef struct crate_gl_frame {
++    uint32_t x, y, width, height;
++    int32_t cursor_x, cursor_y;
++    uint32_t cursor_width, cursor_height;
++    const uint8_t *cursor_rgba; /* premultiplied RGBA or NULL */
++    bool cursor_only;
++} crate_gl_frame;
++
+ typedef struct crate_display_callbacks {
+     size_t size; /* sizeof(crate_display_callbacks) */
+     void *context;
+     /* A new frame, its pixels valid only during the call, on the GPU's
+        thread. */
+     void (*frame)(void *context, uint32_t display, const crate_frame *frame);
++    /* Optional. A shared GLES context has the complete source rectangle
++       attached to GL_READ_FRAMEBUFFER, first row at the top. Copy or submit
++       within this call, leaving GL state unchanged. Return false for a full
++       CPU repaint. NULL frame releases context-local objects before reset or
++       shutdown. The ordinary frame callback remains required for 2D and VNC. */
++    bool (*gl_frame)(void *context, uint32_t display, const crate_gl_frame *frame);
+ } crate_display_callbacks;
+ 
+ /* A virtio-gpu with one screen. `index` receives the display's number. The
+@@ -288,12 +314,13 @@ crate_status crate_config_set_display_modes(crate_config *config, uint32_t displ
+    listen fails crate_machine_create with CRATE_ERR_IO. */
+ crate_status crate_config_add_vnc(crate_config *config, uint32_t display, const char *address);
+ 
+-/* Frames cost a copy out of the GPU, so they are made only while the display
+-   is active: an app turns it off while nothing shows it. Off at start; turning
+-   it on makes a whole frame soon after. Handing the GPU's own surface to the
+-   app, with no copy, is planned. */
++/* Frames are made only while active. Turning on an initially inactive
++   display requests a whole frame. */
+ void crate_display_set_active(crate_machine *machine, uint32_t display, bool active);
+ 
++/* Request a whole frame, e.g. after the app coalesces a burst of updates. */
++void crate_display_refresh(crate_machine *machine, uint32_t display);
++
+ /* Offers the guest new modes while it runs, the first preferred, as a display
+    unplugged and plugged back in with them: a compositor reads modes when a
+    display connects, so this is what makes a desktop take the new preferred
+@@ -304,6 +331,10 @@ void crate_display_set_active(crate_machine *machine, uint32_t display, bool act
+ crate_status crate_display_set_modes(crate_machine *machine, uint32_t display,
+                                      const crate_display_mode *modes, size_t count);
+ 
++/* Prefer 30, 60 (default) or 120 Hz for the first mode. Keeps 60 Hz available.
++ * Changing a live display triggers the same hotplug as changing modes. */
++crate_status crate_display_set_refresh(crate_machine *machine, uint32_t display, uint32_t hz);
++
+ /* ---------------------------------------------------------------- input */
+ 
+ #define CRATE_INPUT_KEYBOARD (1u << 0)
+@@ -355,6 +386,12 @@ crate_status crate_machine_create(const crate_config *config, crate_machine **ma
+ /* Returns at once; the guest runs on the engine's threads. */
+ crate_status crate_machine_start(crate_machine *machine);
+ 
++/* Apple host scheduling hints for JIT and VirGL workers, before or during a run. */
++#define CRATE_QOS_UTILITY 1u
++#define CRATE_QOS_DEFAULT 2u
++#define CRATE_QOS_INITIATED 3u
++crate_status crate_machine_set_worker_qos(crate_machine *machine, uint32_t qos);
++
+ /* Not in this build yet: CRATE_ERR_UNSUPPORTED. */
+ crate_status crate_machine_pause(crate_machine *machine);
+ crate_status crate_machine_resume(crate_machine *machine);
+@@ -366,6 +403,23 @@ crate_status crate_machine_request_shutdown(crate_machine *machine);
+ /* Stops the machine at once, as pulling the plug does. */
+ crate_status crate_machine_kill(crate_machine *machine);
+ 
++/* Absolute balloon target in bytes, rounded down to 4 KiB. Zero deflates.
++   Asynchronous. Returns CRATE_ERR_UNSUPPORTED without a balloon, or
++   CRATE_ERR_INVALID_ARGUMENT for targets larger than guest RAM. */
++crate_status crate_machine_set_balloon_target(crate_machine *machine, uint64_t bytes);
++
++/* Bytes the guest reports inflated, zero if unavailable. This does not
++   measure how many physical bytes the host has recovered. */
++uint64_t crate_machine_balloon_actual(const crate_machine *machine);
++
++/* Requested size for virtio-mem in bytes, rounded down to 2 MiB.
++   Asynchronous. Returns CRATE_ERR_UNSUPPORTED without virtio-mem, or
++   CRATE_ERR_INVALID_ARGUMENT if bytes exceeds max_bytes. */
++crate_status crate_machine_set_memory_target(crate_machine *machine, uint64_t bytes);
++
++/* Bytes currently plugged by the guest's virtio-mem driver, or 0. */
++uint64_t crate_machine_memory_plugged(const crate_machine *machine);
++
+ /* Waits for the machine to stop: up to timeout_ms, or for good if negative.
+    Returns once the state callback reporting the stop has returned;
+    CRATE_ERR_STATE if the machine was never started. */
+diff --git a/tools/crate-run/src/main.rs b/tools/crate-run/src/main.rs
+index 03939e1..b5438a8 100644
+--- a/tools/crate-run/src/main.rs
++++ b/tools/crate-run/src/main.rs
+@@ -35,6 +35,10 @@ usage: crate-run --kernel IMAGE [options]
+   --disk PATH[,ro]         a virtio disk; repeat for vdb, vdc, ...
+   --cpus N                 default 1
+   --memory MIB             default 1024
++  --balloon                offer a memory balloon with free-page reporting
++  --dynamic-memory MAX[,INIT]
++                           offer a virtio-mem region of MAX MiB (multiple of
++                           128 MiB), initially requesting INIT MiB (default MAX)
+   --net                    user-mode networking (10.0.2.15, host 10.0.2.2)
+   --forward [udp:|tcp:][ADDR:]HOSTPORT:GUESTPORT
+                            forward a host port into the guest (implies --net;
+@@ -44,6 +48,7 @@ usage: crate-run --kernel IMAGE [options]
+                            virgl renders the guest's OpenGL ES on the host's
+                            GPU (falls back to 2d if it cannot start); venus
+                            adds Vulkan through Venus (falls back to virgl)
++  --refresh 30|60|120      preferred EDID timing in Hz (default 60)
+   --modes WxH[,WxH...]     the display's modes, the preferred first (default
+                            1024x768,640x480,800x600,1280x960)
+   --vnc PATH               a VNC server for the display on a Unix socket
+@@ -62,11 +67,15 @@ struct Args {
+     disks: Vec<(PathBuf, bool)>,
+     cpus: usize,
+     memory_mib: u64,
++    balloon: bool,
++    dynamic_memory_mib: u64,
++    dynamic_memory_initial_mib: u64,
+     net: bool,
+     forwards: Vec<PortForward>,
+     virtio_console: Option<PathBuf>,
+     display: Option<Gpu>,
+     modes: Vec<Mode>,
++    refresh_hz: u32,
+     vnc: Option<PathBuf>,
+     vnc_tcp: Option<std::net::SocketAddr>,
+     dump_dtb: Option<PathBuf>,
+@@ -145,11 +154,15 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
+         disks: Vec::new(),
+         cpus: 1,
+         memory_mib: 1024,
++        balloon: false,
++        dynamic_memory_mib: 0,
++        dynamic_memory_initial_mib: 0,
+         net: false,
+         forwards: Vec::new(),
+         virtio_console: None,
+         display: None,
+         modes: crate_virt::DEFAULT_MODES.to_vec(),
++        refresh_hz: 60,
+         vnc: None,
+         vnc_tcp: None,
+         dump_dtb: None,
+@@ -181,6 +194,17 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
+                     .parse()
+                     .map_err(|_| "--memory needs a number of MiB")?
+             }
++            "--balloon" => args.balloon = true,
++            "--dynamic-memory" => {
++                let v = value()?;
++                let (max_s, init_s) = v.split_once(',').unwrap_or((v.as_str(), v.as_str()));
++                args.dynamic_memory_mib = max_s
++                    .parse()
++                    .map_err(|_| "--dynamic-memory needs MAX[,INIT] in MiB")?;
++                args.dynamic_memory_initial_mib = init_s
++                    .parse()
++                    .map_err(|_| "--dynamic-memory needs MAX[,INIT] in MiB")?;
++            }
+             "--net" => args.net = true,
+             "--raw" => args.raw = true,
+             "--backend" => {
+@@ -202,6 +226,14 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
+                     }
+                 })
+             }
++            "--refresh" => {
++                args.refresh_hz = match value()?.as_str() {
++                    "120" => 120,
++                    "60" => 60,
++                    "30" => 30,
++                    _ => return Err("--refresh must be 30, 60 or 120".into()),
++                }
++            }
+             "--modes" => args.modes = parse_modes(&value()?)?,
+             "--vnc" => args.vnc = Some(value()?.into()),
+             "--vnc-tcp" => {
+@@ -405,6 +437,9 @@ fn run(args: Args) -> Result<StopReason> {
+     let machine = Arc::new(VirtMachine::new(VirtConfig {
+         cpus: args.cpus,
+         memory: args.memory_mib << 20,
++        balloon: args.balloon,
++        dynamic_memory: args.dynamic_memory_mib << 20,
++        dynamic_memory_initial: args.dynamic_memory_initial_mib << 20,
+         kernel: args.kernel.clone(),
+         raw_kernel: args.raw,
+         initrd: args.initrd.clone(),
+@@ -419,6 +454,9 @@ fn run(args: Args) -> Result<StopReason> {
+         },
+     })?);
+ 
++    if let Some(control) = machine.display(0) {
++        control.set_refresh_hz(args.refresh_hz);
++    }
+     if let (Some(server), Some(control)) = (&vnc, machine.display(0)) {
+         server.attach(Arc::new(control.clone()), machine.input());
+         if let Some(path) = &args.vnc {
+@@ -545,6 +583,9 @@ mod tests {
+             "d.img,ro",
+             "--disk",
+             "e.img",
++            "--balloon",
++            "--dynamic-memory",
++            "512,256",
+             "--forward",
+             "2223:22",
+             "--cpus",
+@@ -555,6 +596,14 @@ mod tests {
+             a.disks,
+             vec![("d.img".into(), true), ("e.img".into(), false)]
+         );
++        assert!(a.balloon);
++        assert_eq!(a.dynamic_memory_mib, 512);
++        assert_eq!(a.dynamic_memory_initial_mib, 256);
++        assert!(
++            !parse(["--kernel", "k"].into_iter().map(String::from))
++                .unwrap()
++                .balloon
++        );
+         assert!(a.net, "a forward implies the network");
+         assert_eq!(a.cpus, 4);
+         assert!(
+@@ -565,6 +614,18 @@ mod tests {
+             parse_modes("800x600,1280x960").unwrap(),
+             [Mode::new(800, 600), Mode::new(1280, 960)]
+         );
++        assert_eq!(a.refresh_hz, 60);
++        let rate = |hz| {
++            parse(
++                ["--kernel", "k", "--display", "virgl", "--refresh", hz]
++                    .into_iter()
++                    .map(String::from),
++            )
++        };
++        for (value, hz) in [("30", 30), ("60", 60), ("120", 120)] {
++            assert_eq!(rate(value).unwrap().refresh_hz, hz);
++        }
++        assert!(rate("90").is_err());
+         assert!(parse_modes("800x").is_err());
+         assert!(parse_modes("5000x600").is_err());
+     }

@@ -3,9 +3,8 @@
 # (vX.Y), as a release. Install it with Scripts/sign-ipa.sh, which signs it
 # with this team's certificate and profiles, or sign it with any other.
 #
-# The libraries come prebuilt and pinned, as Scripts/fetch-*.sh get them on a
-# Mac: the frameworks release of this repository, and StikJIT's and crate's own
-# releases.
+# Fetch the pinned frameworks and StikJIT, and build the pinned engine
+# with the performance patches in Scripts/patches/crate/.
 name: ipa
 on:
   push:
@@ -35,7 +34,7 @@ jobs:
       - run: brew install xcodegen
       - name: Frameworks
         env:
-          # For gh, checking each pinned release's attestation.
+          # For gh, checking the frameworks release attestation.
           GH_TOKEN: ${{ github.token }}
           VERIFY_ATTESTATION: 1
         run: |
@@ -84,7 +83,7 @@ jobs:
           cat > notes.md <<EOF
           crate $GITHUB_REF_NAME for iPhone and iPad, unsigned: sign it with your own Apple account, then install it. [INSTALL.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/INSTALL.md) has the steps, and a request to paste into Claude Code, which does them for you.
 
-          Built from $GITHUB_SHA with crate $(cat "$GITHUB_WORKSPACE/Frameworks/Crate.version") and $(cat "$GITHUB_WORKSPACE/Frameworks/Frameworks.version"), each attested. To check where this IPA came from: \`gh attestation verify crate-unsigned.ipa --repo $GITHUB_REPOSITORY\`
+          Built from $GITHUB_SHA with patched crate $(cat "$GITHUB_WORKSPACE/Frameworks/Crate.version") and $(cat "$GITHUB_WORKSPACE/Frameworks/Frameworks.version"). To check where this IPA came from: \`gh attestation verify crate-unsigned.ipa --repo $GITHUB_REPOSITORY\`
 
               SHA-256 $(cut -d' ' -f1 crate-unsigned.ipa.sha256)
           EOF
