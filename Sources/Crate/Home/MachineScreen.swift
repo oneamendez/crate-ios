@@ -531,6 +531,9 @@ struct MachineScreen: View {
         }
         // Already running this VM (the screen reopened), or another one.
         guard !runner.isRunning else { return }
+        runner.display.onFrameSize = { [weak store, id = machine.id] size in
+            store?.receivedFrame(size, for: id)
+        }
         runner.start(machine, region: region)
         store.markStarted(machine)
     }

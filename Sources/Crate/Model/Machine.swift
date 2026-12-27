@@ -15,7 +15,11 @@ struct Machine: Identifiable, Codable, Hashable {
     var diskGB: Int
     var diskUsedGB: Double
     var desktop: String
+    /// The configured boot mode, independent of the mode the guest selects.
     var display: String
+    /// Actual pixels of the last frame, absent on older installs and before
+    /// a VM draws for the first time. The frame carries no desktop scale.
+    var lastFrame: FrameSize?
     var architecture = "arm64"
     /// An asset name. Nil until the VM has run once and there is something to show.
     var screenshot: String?
@@ -36,6 +40,13 @@ struct Machine: Identifiable, Codable, Hashable {
     /// When its card's preview (GuestFiles.preview) was last saved; nil
     /// before it has been stopped from its screen.
     var previewDate: Date?
+
+    struct FrameSize: Codable, Hashable {
+        let width: Int
+        let height: Int
+
+        var label: String { "\(width) × \(height)" }
+    }
 
     var isFullWidthInLandscape: Bool { fullWidthInLandscape ?? true }
 
