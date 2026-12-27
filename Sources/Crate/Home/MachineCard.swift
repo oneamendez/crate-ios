@@ -225,7 +225,8 @@ struct MachineSpecs: View {
                      value: "\(machine.diskUsedGB.formatted(.number.precision(.fractionLength(1)))) of \(machine.diskGB) GB")
             if rows > 1 {
                 SpecTile(title: "Desktop", systemImage: "macwindow", value: machine.desktop)
-                SpecTile(title: "Display", systemImage: "display", value: machine.display)
+                SpecTile(title: machine.lastFrame == nil ? "Default resolution" : "Last resolution",
+                         systemImage: "display", value: machine.lastFrame?.label ?? machine.display)
                 SpecTile(title: "Last used", systemImage: "clock", value: Format.relative(machine.lastStarted))
             }
         }

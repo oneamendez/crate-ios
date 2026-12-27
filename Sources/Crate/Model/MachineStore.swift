@@ -57,6 +57,12 @@ final class MachineStore {
         machines[index].previewDate = .now
     }
 
+    func receivedFrame(_ size: Machine.FrameSize, for id: Machine.ID) {
+        guard let index = machines.firstIndex(where: { $0.id == id }),
+              machines[index].lastFrame != size else { return }
+        machines[index].lastFrame = size
+    }
+
     func markStarted(_ machine: Machine) {
         guard let index = machines.firstIndex(where: { $0.id == machine.id }) else { return }
         machines[index].lastStarted = .now

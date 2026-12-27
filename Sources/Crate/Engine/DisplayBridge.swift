@@ -35,6 +35,9 @@ final class DisplayBridge: @unchecked Sendable {
     private var flushScheduled = false
     /// Each viewer's, handed the screen as it is now, or nil once there's none.
     private var sinks: [Viewer: @MainActor (CGImage?) -> Void] = [:]
+    /// Report a size once per change, regardless of which viewer is active.
+    @MainActor var onFrameSize: ((Machine.FrameSize) -> Void)?
+    @MainActor private var reportedSize: Machine.FrameSize?
     private var wantsActive = false
     /// The VM's own size and a few common ones, offered after the preferred
     /// size.
@@ -231,6 +234,7 @@ final class DisplayBridge: @unchecked Sendable {
 
     @MainActor
     private func forgetScreen() {
+        reportedSize = nil
         let sinks = lock.withLock { () -> [@MainActor (CGImage?) -> Void] in
             pixels?.deallocate()
             pixels = nil
@@ -254,7 +258,10 @@ final class DisplayBridge: @unchecked Sendable {
             return first ? self.machine : nil
         }
         if let machine { crate_display_set_active(machine, index, true) }
-        if let image = picture() { sink(image) }
+        if let image = picture() {
+            reportSize(of: image)
+            sink(image)
+        }
         if viewer == .external { onExternalChange?(true) }
     }
 
@@ -358,7 +365,16 @@ final class DisplayBridge: @unchecked Sendable {
             return Array(self.sinks.values)
         }
         guard !sinks.isEmpty, let image = picture() else { return }
+        reportSize(of: image)
         for sink in sinks { sink(image) }
+    }
+
+    @MainActor
+    private func reportSize(of image: CGImage) {
+        let size = Machine.FrameSize(width: image.width, height: image.height)
+        guard size != reportedSize else { return }
+        reportedSize = size
+        onFrameSize?(size)
     }
 
     /// The screen so far, at the guest's own size: what a screenshot is of.
