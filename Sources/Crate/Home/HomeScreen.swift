@@ -53,7 +53,11 @@ struct HomeScreen: View {
                     store.delete(machine)
                 }
             } message: { machine in
-                Text("Its disk (\(Format.bytes(Int64(machine.diskUsedGB * 1e9)))) is removed from this iPhone. This can't be undone.")
+                if let disk = DiskAllocation(at: GuestFiles(for: machine).disk) {
+                    Text("This removes the VM and its disk image (\(disk.allocatedLabel) allocated) from this device. This can't be undone.")
+                } else {
+                    Text("This removes the VM and its files from this device. This can't be undone.")
+                }
             }
             .sheet(item: $editing) { machine in
                 MachineSettingsSheet(machine: machine)
