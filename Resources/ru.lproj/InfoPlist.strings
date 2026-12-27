@@ -1,0 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+
+"NSLocalNetworkUsageDescription" = "Для включения JIT приложение crate ищет на этом устройстве службу удалённого сопряжения.";
+"NSPhotoLibraryAddUsageDescription" = "Приложение crate сохраняет снимки экрана виртуальных машин в «Фото».";

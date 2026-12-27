@@ -26,7 +26,7 @@ enum Format {
 
     /// "1 hour ago". Nil reads as "Never".
     static func relative(_ date: Date?) -> String {
-        guard let date else { return "Never" }
+        guard let date else { return String(localized: "Never") }
         return date.formatted(.relative(presentation: .named))
     }
 

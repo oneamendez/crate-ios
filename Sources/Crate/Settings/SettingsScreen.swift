@@ -71,7 +71,7 @@ struct SettingsScreen: View {
                     jit.showingSetup = true
                 } label: {
                     LabeledContent {
-                        Text(jit.isPaired ? "Paired" : "Not Set Up")
+                        Text(jit.isPaired ? String(localized: "Paired") : String(localized: "Not Set Up"))
                     } label: {
                         Label("Set Up JIT", systemImage: "checklist")
                     }
@@ -93,11 +93,11 @@ struct SettingsScreen: View {
 
     private var statusText: String {
         switch jit.state {
-        case .checking: "Checking…"
-        case .on(let mb): "On, \(mb) MB code region"
-        case .off where jit.isOn: "Pretending On"
-        case .off: "Off"
-        case .failed: "Didn't Work"
+        case .checking: String(localized: "Checking…")
+        case .on(let mb): String(localized: "On, \(mb) MB code region")
+        case .off where jit.isOn: String(localized: "Pretending On")
+        case .off: String(localized: "Off")
+        case .failed: String(localized: "Didn't Work")
         }
     }
 
@@ -119,11 +119,11 @@ struct SettingsScreen: View {
         if let problem = jit.problem { parts.append(problem) }
         switch selectedMethod {
         case .builtInStikJIT:
-            parts.append("Built-in StikJIT needs this iPhone paired with crate and LocalDevVPN connected. Set Up JIT walks through both.")
+            parts.append(String(localized: "Built-in StikJIT needs this iPhone paired with crate and LocalDevVPN connected. Set Up JIT walks through both."))
         case .stikDebug:
-            parts.append("StikDebug opens, asks you to confirm, then brings you back to crate.")
+            parts.append(String(localized: "StikDebug opens, asks you to confirm, then brings you back to crate."))
         }
-        parts.append("crate needs JIT to run a VM. The code region is the memory set aside for translated code, claimed once per launch, so a change applies the next time crate opens.")
+        parts.append(String(localized: "crate needs JIT to run a VM. The code region is the memory set aside for translated code, claimed once per launch, so a change applies the next time crate opens."))
         return parts.joined(separator: "\n\n")
     }
 
@@ -132,13 +132,13 @@ struct SettingsScreen: View {
     private var memorySection: some View {
         Section {
             LabeledContent("Increased limit",
-                           value: memory.hasIncreasedLimit ? "Yes" : "No")
+                           value: memory.hasIncreasedLimit ? String(localized: "Yes") : String(localized: "No"))
             LabeledContent("Memory limit") {
-                Text(memory.limit.map { Format.memory($0) } ?? "Not reported")
+                Text(memory.limit.map { Format.memory($0) } ?? String(localized: "Not reported"))
                     .monospacedDigit()
             }
             LabeledContent("Available memory") {
-                Text(memory.available.map { Format.memory($0, decimals: 2) } ?? "Not reported")
+                Text(memory.available.map { Format.memory($0, decimals: 2) } ?? String(localized: "Not reported"))
                     .monospacedDigit()
                     .contentTransition(.numericText())
             }
@@ -155,9 +155,9 @@ struct SettingsScreen: View {
 
     private var memoryFooter: String {
         if memory.available == nil {
-            return "The Simulator has no memory limit, so iOS reports nothing here. On an iPhone these come from iOS and update every few seconds."
+            return String(localized: "The Simulator has no memory limit, so iOS reports nothing here. On an iPhone these come from iOS and update every few seconds.")
         }
-        return "A VM's memory comes out of the available memory, up to the limit iOS sets. The increased-memory-limit entitlement raises the limit."
+        return String(localized: "A VM's memory comes out of the available memory, up to the limit iOS sets. The increased-memory-limit entitlement raises the limit.")
     }
 
     /// Re-reads the figures every few seconds while Settings is on screen.
@@ -188,10 +188,10 @@ struct SettingsScreen: View {
             Text("Graphics")
         } footer: {
             Text(available
-                 ? "What runs the VMs' Vulkan apps on the GPU. KosmicKrisp runs more of them, Blender among them, and hands their frames straight to the desktop. MoltenVK is there in case an app misbehaves on KosmicKrisp. A change applies the next time crate opens."
+                 ? String(localized: "What runs the VMs' Vulkan apps on the GPU. KosmicKrisp runs more of them, Blender among them, and hands their frames straight to the desktop. MoltenVK is there in case an app misbehaves on KosmicKrisp. A change applies the next time crate opens.")
                  : inBuild
-                 ? "The VMs' Vulkan apps run on MoltenVK: KosmicKrisp needs a GPU with Metal 4."
-                 : "The VMs' Vulkan apps run on MoltenVK: this build of crate doesn't include KosmicKrisp.")
+                 ? String(localized: "The VMs' Vulkan apps run on MoltenVK: KosmicKrisp needs a GPU with Metal 4.")
+                 : String(localized: "The VMs' Vulkan apps run on MoltenVK: this build of crate doesn't include KosmicKrisp."))
         }
     }
 
@@ -220,13 +220,11 @@ struct SettingsScreen: View {
 
     private var logsFooter: String {
         guard logsEnabled else {
-            return "crate isn't logging, and has deleted its logs."
+            return String(localized: "crate isn't logging, and has deleted its logs.")
         }
-        var text = "crate logs what it and the VM engine do, this launch and the last, so "
-            + "Export Logs can share them for a bug report."
+        var text = String(localized: "crate logs what it and the VM engine do, this launch and the last, so Export Logs can share them for a bug report.")
         if trackMemory {
-            text += " Track Memory Use adds crate's memory use every \(MemoryLog.interval) seconds "
-                + "while a VM runs, about 40 KB an hour, so the log shows if iOS closed crate for using too much."
+            text += String(localized: " Track Memory Use adds crate's memory use every \(MemoryLog.interval) seconds while a VM runs, about 40 KB an hour, so the log shows if iOS closed crate for using too much.")
         }
         return text
     }

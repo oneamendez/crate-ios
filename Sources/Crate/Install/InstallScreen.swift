@@ -184,9 +184,9 @@ struct InstallScreen: View {
     }
 
     private var memoryFooter: String {
-        var text = "The most memory the VM may use. You can change it later in the VM's settings."
+        var text = String(localized: "The most memory the VM may use. You can change it later in the VM's settings.")
         if let limit = MemoryReport().limit, UInt64(memoryGB) << 30 > limit {
-            text += " crate can only claim \(Format.memory(limit)) on this \(UIDevice.current.localizedModel), so the VM gets less."
+            text += String(localized: " crate can only claim \(Format.memory(limit)) on this \(UIDevice.current.localizedModel), so the VM gets less.")
         }
         return text
     }
@@ -224,18 +224,15 @@ struct InstallScreen: View {
     /// Settings app's is, so a number here would disagree with one or the other.
     private var diskFooter: String {
         let device = UIDevice.current.localizedModel
-        var text = "The most the VM can store. It's set now and can't be changed once the VM is installed. "
-            + "It takes up space on this \(device) as the VM writes, plus up to about "
-            + "\(Format.memory(DiskSize.setAside(diskGB))) that Linux sets aside as it starts using a disk this size."
+        var text = String(localized: "The most the VM can store. It's set now and can't be changed once the VM is installed. It takes up space on this \(device) as the VM writes, plus up to about \(Format.memory(DiskSize.setAside(diskGB))) that Linux sets aside as it starts using a disk this size.")
         if let free = freeBytes, Int64(diskGB) << 30 > free {
-            text += " That's more than this \(device) has free: "
-                + "if the \(device) fills up first, the VM can't save anything more."
+            text += String(localized: " That's more than this \(device) has free: if the \(device) fills up first, the VM can't save anything more.")
         }
         return text
     }
 
     private var cancelTitle: String {
-        "Stop Installing \(installer.image?.name ?? "")?"
+        String(localized: "Stop Installing \(installer.image?.name ?? "")?")
     }
 
     // MARK: - Install controls
@@ -264,18 +261,18 @@ struct InstallScreen: View {
                         .multilineTextAlignment(.center)
                 }
             case .downloading(let done, let total):
-                progress(title: "Downloading \(installer.image?.name ?? "")…",
+                progress(title: String(localized: "Downloading \(installer.image?.name ?? "")…"),
                          value: total > 0 ? Double(done) / Double(total) : 0,
-                         detail: "\(Format.bytes(done)) of \(Format.bytes(total)) · Keep crate open until it's done.",
+                         detail: String(localized: "\(Format.bytes(done)) of \(Format.bytes(total)) · Keep crate open until it's done."),
                          cancellable: true)
             case .unpacking(let done, let total):
-                progress(title: "Unpacking \(installer.image?.name ?? "")…",
+                progress(title: String(localized: "Unpacking \(installer.image?.name ?? "")…"),
                          value: total > 0 ? Double(done) / Double(total) : 0,
-                         detail: "\(Format.bytes(done)) of \(Format.bytes(total)) · Keep crate open until it's done.",
+                         detail: String(localized: "\(Format.bytes(done)) of \(Format.bytes(total)) · Keep crate open until it's done."),
                          cancellable: true)
             case .finishing:
-                progress(title: "Installing \(installer.image?.name ?? "")…", value: nil,
-                         detail: "Checking the disk and setting up your account", cancellable: false)
+                progress(title: String(localized: "Installing \(installer.image?.name ?? "")…"), value: nil,
+                         detail: String(localized: "Checking the disk and setting up your account"), cancellable: false)
             case .done(let machine):
                 HStack(spacing: 12) {
                     Image(systemName: "checkmark.circle.fill")
@@ -338,12 +335,12 @@ struct InstallScreen: View {
     private func spaceNeeded(_ image: CatalogImage) -> String {
         let needed = neededBytes(image)
         guard let free = freeBytes else {
-            return "Downloads \(Format.bytes(image.downloadBytes)) · needs \(Format.bytes(needed)) of storage"
+            return String(localized: "Downloads \(Format.bytes(image.downloadBytes)) · needs \(Format.bytes(needed)) of storage")
         }
         if free < needed {
-            return "Free up \(Format.bytes(needed - free)) to install \(image.name)."
+            return String(localized: "Free up \(Format.bytes(needed - free)) to install \(image.name).")
         }
-        return "Downloads \(Format.bytes(image.downloadBytes)) · needs \(Format.bytes(needed)) · \(Format.bytes(free)) available"
+        return String(localized: "Downloads \(Format.bytes(image.downloadBytes)) · needs \(Format.bytes(needed)) · \(Format.bytes(free)) available")
     }
 }
 
@@ -466,7 +463,7 @@ struct AccountSheet: View {
             }
             .textContentType(.newPassword)
             .focused($passwordFocused)
-            Button(shown ? "Hide Password" : "Show Password",
+            Button(shown ? String(localized: "Hide Password") : String(localized: "Show Password"),
                    systemImage: shown ? "eye.slash" : "eye") {
                 let wasFocused = passwordFocused
                 showsPassword.toggle()
