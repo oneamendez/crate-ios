@@ -17,6 +17,7 @@ struct SeedDisk {
     let hostname: String
     let timeZone: String
     let vendorData: String?
+    let isUbuntu: Bool
 
     /// A user name Linux accepts: lowercase letters, digits, "_" and "-",
     /// starting with a letter or "_", at most 32 characters.
@@ -31,14 +32,17 @@ struct SeedDisk {
     }
 
     var userData: String {
-        """
+        // Ubuntu's desktop checks group membership for administrator prompts.
+        // A per-user sudoers entry alone does not set that membership.
+        let adminGroup = isUbuntu ? "\n    groups: [sudo]" : ""
+        return """
         #cloud-config
         hostname: \(hostname)
         users:
           - name: \(user)
             gecos: \(user)
             shell: /bin/bash
-            sudo: ALL=(ALL) ALL
+            sudo: ALL=(ALL) ALL\(adminGroup)
             lock_passwd: false
             passwd: "\(SHA512Crypt.hash(password))"
         ssh_pwauth: true
