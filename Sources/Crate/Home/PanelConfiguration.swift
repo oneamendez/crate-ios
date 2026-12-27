@@ -40,9 +40,15 @@ struct PanelConfiguration: Equatable {
         return list == [.fold] ? [] : list
     }
 
-    func displayed(compact: Bool) -> [PanelItem] {
-        let items = visible
-        return compact && items.contains(.fold) ? [.fold] : items
+    func displayed(compact: Bool, foldSlot: Int? = nil) -> [PanelItem] {
+        var items = visible
+        guard let index = items.firstIndex(of: .fold) else { return items }
+        if compact { return [.fold] }
+        if let slot = foldSlot, items.indices.contains(slot), slot != index {
+            items.remove(at: index)
+            items.insert(.fold, at: slot)
+        }
+        return items
     }
 
     mutating func toggle(_ item: PanelItem) {

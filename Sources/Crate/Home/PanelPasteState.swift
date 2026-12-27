@@ -15,9 +15,12 @@ struct PanelPasteState {
     }
 
     mutating func refresh(display: ObjectIdentifier, active: Bool, hasText: @autoclosure () -> Bool) {
-        detach()
-        // The metadata query must not run while the app or scene is inactive.
-        if active && hasText() { self.display = display }
+        // Repeated presentation callbacks for the same owner must not
+        // replace a working control. Clipboard changes explicitly detach.
+        let next = active && hasText() ? display : nil
+        guard next != self.display else { return }
+        revision &+= 1
+        self.display = next
     }
 
     func accepts(_ revision: UInt, display: ObjectIdentifier) -> Bool {

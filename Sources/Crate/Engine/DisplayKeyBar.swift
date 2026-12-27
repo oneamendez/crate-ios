@@ -20,34 +20,134 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
     /// A key went down or came up.
     var onKey: ((UInt16, Bool) -> Void)?
     var onPaste: ((String) -> Void)?
-    private let pasteTarget = KeyPasteTarget()
+    /// Input accessories can be hosted in a different window. Use the VM's
+    /// active responder to identify the scene, including the below-fold row.
+    var pasteWindow: (() -> UIWindow?)?
+    private var pastePlaceholder: UIButton?
     private var pasteControl: UIPasteControl?
+    private var pasteTarget: KeyPasteTarget?
+    private var pasteSlot = PanelPasteState()
+    private var pasteRestore: Task<Void, Never>?
+
     var showsPaste = false {
         didSet {
             guard showsPaste != oldValue else { return }
             if showsPaste {
-                let config = UIPasteControl.Configuration()
-                config.displayMode = .iconOnly
-                config.baseBackgroundColor = Self.darkKeyColor
-                config.baseForegroundColor = Self.labelColor
-                config.cornerStyle = .small
-                let control = UIPasteControl(configuration: config)
-                control.accessibilityLabel = "Paste from iPad"
-                pasteTarget.deliver = { [weak self] text in
-                    guard let self, self.showsPaste, self.window != nil else { return }
-                    self.unlatch()
-                    self.onPaste?(text)
-                }
-                control.target = pasteTarget
-                addSubview(control)
-                pasteControl = control
+                let cap = makeButton(title: nil, icon: "doc.on.clipboard", dark: true)
+                cap.isEnabled = false
+                cap.isUserInteractionEnabled = false
+                cap.accessibilityLabel = "Paste from iPad"
+                cap.accessibilityValue = "No text available"
+                addSubview(cap)
+                pastePlaceholder = cap
+                refreshPaste()
             } else {
-                pasteTarget.cancel()
-                pasteControl?.removeFromSuperview()
-                pasteControl = nil
+                suspendPaste()
+                pastePlaceholder?.removeFromSuperview()
+                pastePlaceholder = nil
             }
             setNeedsLayout()
         }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if showsPaste { refreshPaste() }
+    }
+
+    /// The disabled cap and the system control share one frame. Only one
+    /// is visible at a time, and only the system control can receive taps.
+    func suspendPaste() {
+        pasteRestore?.cancel()
+        pasteRestore = nil
+        pasteSlot.detach()
+        pasteTarget?.cancel()
+        pasteTarget = nil
+        pasteControl?.target = nil
+        pasteControl?.removeFromSuperview()
+        pasteControl = nil
+        pastePlaceholder?.isHidden = false
+    }
+
+    private var activeWindow: UIWindow? {
+        guard showsPaste, window != nil, let owner = pasteWindow?(),
+              owner.windowScene?.activationState == .foregroundActive,
+              UIApplication.shared.applicationState == .active,
+              UIApplication.shared.isProtectedDataAvailable else { return nil }
+        return owner
+    }
+
+    @objc private func pasteChanged(_ note: Notification) {
+        guard showsPaste, window != nil else { return }
+        if let scene = note.object as? UIScene, let owner = pasteWindow?(),
+           scene !== owner.windowScene { return }
+        switch note.name {
+        case UIApplication.willResignActiveNotification, UIApplication.protectedDataWillBecomeUnavailableNotification,
+             UIScene.willDeactivateNotification:
+            suspendPaste()
+        case UIPasteboard.changedNotification:
+            suspendPaste()
+            refreshPaste()
+        default:
+            refreshPaste()
+        }
+    }
+
+    func refreshPaste() {
+        guard showsPaste else { return }
+        pasteRestore?.cancel()
+        pasteRestore = nil
+        // A measured, attached row can show the live key in the same frame.
+        if restorePasteIfReady() { return }
+        suspendPaste()
+        guard window != nil else { return }
+        pasteRestore = Task { @MainActor [weak self] in
+            for delay in [80, 500] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                if self.restorePasteIfReady() { return }
+            }
+        }
+    }
+
+    private func restorePasteIfReady() -> Bool {
+        guard let owner = activeWindow, let cap = pastePlaceholder, !cap.bounds.isEmpty else { return false }
+        let id = ObjectIdentifier(owner)
+        let previous = pasteSlot.revision
+        pasteSlot.refresh(display: id, active: true, hasText: UIPasteboard.general.hasStrings)
+        guard pasteSlot.available else { return false }
+        if previous == pasteSlot.revision, pasteControl?.superview === self { return true }
+        pasteTarget?.cancel()
+        pasteControl?.target = nil
+        pasteControl?.removeFromSuperview()
+        installPaste(in: cap, owner: id)
+        return true
+    }
+
+    private func installPaste(in cap: UIButton, owner: ObjectIdentifier) {
+        let config = UIPasteControl.Configuration()
+        config.displayMode = .iconOnly
+        config.baseBackgroundColor = Self.darkKeyColor
+        config.baseForegroundColor = Self.labelColor
+        config.cornerStyle = .small
+        let control = UIPasteControl(configuration: config)
+        control.accessibilityLabel = cap.accessibilityLabel
+        control.frame = cap.frame
+        let revision = pasteSlot.revision
+        let target = KeyPasteTarget()
+        target.isCurrent = { [weak self] in
+            guard let self, let active = self.activeWindow, ObjectIdentifier(active) == owner else { return false }
+            return self.pasteSlot.accepts(revision, display: owner)
+        }
+        target.deliver = { [weak self] text in
+            self?.unlatch()
+            self?.onPaste?(text)
+        }
+        pasteTarget = target
+        control.target = target
+        pasteControl = control
+        cap.isHidden = true
+        addSubview(control)
     }
 
     /// The keyboard should go away.
@@ -107,6 +207,15 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
         super.init(frame: CGRect(x: 0, y: 0, width: 320, height: Self.height), inputViewStyle: .keyboard)
         allowsSelfSizing = true
         build()
+        if hasSuper {
+            for name in [UIApplication.willResignActiveNotification, UIApplication.didBecomeActiveNotification,
+                         UIApplication.protectedDataWillBecomeUnavailableNotification,
+                         UIApplication.protectedDataDidBecomeAvailableNotification,
+                         UIScene.willDeactivateNotification, UIScene.didActivateNotification,
+                         UIPasteboard.changedNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(pasteChanged(_:)), name: name, object: nil)
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -209,7 +318,7 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
     /// Lets go of anything still held, as when the keyboard goes away
     /// mid-press.
     func releaseAll() {
-        pasteTarget.cancel()
+        suspendPaste()
         for (_, pressed) in held {
             for code in pressed.reversed() { onKey?(code, false) }
         }
@@ -231,7 +340,7 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
         let phone = UIDevice.current.userInterfaceIdiom == .phone
         let layout = KeyRowLayout(width: bounds.width, phone: phone,
                                   required: leading.count + trailing.count + (showsPaste ? 1 : 0),
-                                  symbols: symbols.count, functions: functionKeys.count)
+                                  symbols: symbols.count, functions: functionKeys.count, hasPaste: showsPaste)
         let minimum = layout.functionWidth
         let pad = layout.gap
 
@@ -264,7 +373,13 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
             key.button.frame = CGRect(x: right - wide, y: 4, width: wide, height: height)
             right -= wide + pad
         }
-        pasteControl?.frame = CGRect(x: right - wide, y: 4, width: wide, height: height)
+        if let cap = pastePlaceholder {
+            let frame = layout.pasteFrame(right: right, rowHeight: bounds.height)
+            let wasEmpty = cap.bounds.isEmpty
+            cap.frame = frame
+            pasteControl?.frame = frame
+            if wasEmpty != frame.isEmpty { refreshPaste() }
+        }
     }
 
     // MARK: - Appearance
@@ -331,19 +446,20 @@ private final class KeyButton: UIButton {
 @MainActor
 private final class KeyPasteTarget: NSObject, UIPasteConfigurationSupporting {
     var pasteConfiguration: UIPasteConfiguration? = UIPasteConfiguration(forAccepting: NSString.self)
+    var isCurrent: (() -> Bool)?
     var deliver: ((String) -> Void)?
     private var generation = 0
 
     func cancel() { generation &+= 1 }
 
     func paste(itemProviders: [NSItemProvider]) {
-        guard let item = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return }
+        guard isCurrent?() == true, let item = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return }
         cancel()
         let request = generation
         item.loadObject(ofClass: NSString.self) { [weak self] value, _ in
             guard let text = value as? String else { return }
             Task { @MainActor in
-                guard let self, self.generation == request else { return }
+                guard let self, self.generation == request, self.isCurrent?() == true else { return }
                 self.deliver?(text)
             }
         }

@@ -5,6 +5,35 @@
 import SwiftUI
 import UIKit
 
+/// Keep the final slot of an expanded drag so the other buttons stay under
+/// the user's finger at release, even after dragging away from an edge.
+struct PanelAnchor: DynamicProperty {
+    @AppStorage("crate.touch.x") private(set) var x = 0.5
+    @AppStorage("crate.touch.y") private(set) var y = 0.0
+    @AppStorage("crate.touch.panel.dragSlot") private var slot = -1
+    @AppStorage("crate.touch.panel.dragVertical") private var upright = false
+
+    var pinned: (vertical: Bool, index: Int)? {
+        slot >= 0 ? (upright, slot) : nil
+    }
+
+    func drop(_ layout: PadBarLayout, by translation: CGSize, compact: Bool) {
+        let point = layout.fractions(by: translation)
+        x = point.x
+        y = point.y
+        upright = layout.vertical
+        slot = compact ? -1 : layout.foldSlot
+    }
+
+    func forgetSlot() { slot = -1 }
+
+    func reset() {
+        forgetSlot()
+        x = 0.5
+        y = 0
+    }
+}
+
 @MainActor
 struct PadBar: View {
     @Binding var keyboard: Bool
@@ -18,8 +47,7 @@ struct PadBar: View {
     @AppStorage("crate.touch.opacity") private var opacity = 0.4
     @AppStorage("crate.touch.compact") private var compact = false
     @AppStorage("crate.touch.vertical") private var vertical = false
-    @AppStorage("crate.touch.x") private var x = 0.5
-    @AppStorage("crate.touch.y") private var y = 0.0
+    private var anchor = PanelAnchor()
     @GestureState private var delta: CGSize? = nil
     @State private var lastDrop = -Double.infinity
 
@@ -33,7 +61,9 @@ struct PadBar: View {
             let items = config.visible
             let folded = compact && items.contains(.fold)
             let layout = PadBarLayout(area: area, vertical: vertical, compact: folded,
-                                      x: x, y: y, delta: delta ?? .zero, buttons: items.count, size: size)
+                                      x: anchor.x, y: anchor.y, delta: delta ?? .zero,
+                                      buttons: items.count, size: size, foldIndex: items.firstIndex(of: .fold),
+                                      pinned: anchor.pinned)
             if layout.side > 0 && !items.isEmpty {
                 let frame = layout.frame
                 ZStack(alignment: .topLeading) {
@@ -84,9 +114,7 @@ struct PadBar: View {
             .updating($delta) { value, offset, _ in offset = value.translation }
             .onEnded { value in
                 lastDrop = ProcessInfo.processInfo.systemUptime
-                let stored = layout.fractions(by: value.translation)
-                x = stored.x
-                y = stored.y
+                anchor.drop(layout, by: value.translation, compact: compact)
             }
     }
 
@@ -97,8 +125,8 @@ struct PadBar: View {
     private func controls(_ layout: PadBarLayout, config: PanelConfiguration) -> some View {
         let stack = layout.vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         return stack {
-            ForEach(config.displayed(compact: compact)) { item in
-                control(item, layout: layout, config: config)
+            ForEach(config.displayed(compact: compact, foldSlot: layout.foldSlot)) { item in
+                control(item, layout: layout)
                     .frame(width: layout.side, height: layout.side)
             }
         }
@@ -106,7 +134,7 @@ struct PadBar: View {
     }
 
     @ViewBuilder
-    private func control(_ item: PanelItem, layout: PadBarLayout, config: PanelConfiguration) -> some View {
+    private func control(_ item: PanelItem, layout: PadBarLayout) -> some View {
         let side = layout.side
         switch item {
         case .touch:
@@ -139,22 +167,16 @@ struct PadBar: View {
         case .more:
             more(side)
         case .fold:
-            disclosure(layout, items: config.visible)
+            disclosure(layout)
         }
     }
 
-    private func disclosure(_ layout: PadBarLayout, items: [PanelItem]) -> some View {
-        let index = items.firstIndex(of: .fold) ?? 0
-        let forward = compact == (index < items.count / 2)
-        let direction = layout.vertical ? (forward ? "down" : "up") : (forward ? "right" : "left")
-        return Button {
+    private func disclosure(_ layout: PadBarLayout) -> some View {
+        Button {
             guard acceptsTap else { return }
-            let moved = layout.togglingFold(at: index, expanding: compact)
-            x = moved.x
-            y = moved.y
             compact.toggle()
         } label: {
-            Image(systemName: "chevron." + direction)
+            Image(systemName: layout.chevron)
                 .frame(width: layout.side, height: layout.side)
                 .contentShape(Rectangle())
         }.accessibilityLabel(compact ? "Expand Panel" : "Collapse Panel")
@@ -171,7 +193,7 @@ struct PadBar: View {
             Divider()
             Button("Panel Settings", systemImage: "slider.horizontal.3", action: editPanel)
             Toggle("Vertical Panel", isOn: $vertical)
-            Button("Move Panel Back to Top") { x = 0.5; y = 0 }
+            Button("Move Panel Back to Top") { anchor.reset() }
         } label: {
             Image(systemName: "ellipsis.circle")
                 .foregroundStyle(.white)

@@ -332,6 +332,9 @@ struct DisplayView: UIViewRepresentable {
 
         @objc private func keyboardDidChange(_ note: Notification) {
             updateKeyboard(note, settled: true)
+            if note.name == UIResponder.keyboardDidShowNotification, isFirstResponder {
+                keyBar.refreshPaste()
+            }
         }
 
         private func updateKeyboard(_ note: Notification, settled: Bool) {
@@ -347,6 +350,7 @@ struct DisplayView: UIViewRepresentable {
         @objc private func keyboardWillHide(_ note: Notification) {
             guard keyboardOnScreen != nil else { return }
             if let source = note.object as? UIScreen, source !== window?.windowScene?.screen { return }
+            keyBar.suspendPaste()
             keyboardOnScreen = nil
             keyboardSettled = false
             moveClearOfKeyboard(note)
@@ -775,6 +779,10 @@ struct DisplayView: UIViewRepresentable {
         private func makeKeyBar() -> DisplayKeyBar {
             let bar = DisplayKeyBar()
             bar.onKey = { [weak self] code, down in self?.bridge.key(code, down: down) }
+            bar.pasteWindow = { [weak self, weak bar] in
+                guard let self, self.isFirstResponder, self.keyBar === bar else { return nil }
+                return self.window
+            }
             bar.onPaste = { [weak self] text in
                 guard let self, self.showsPaste, self.isFirstResponder,
                       self.window != nil, self.imageSize != .zero else { return }
@@ -814,6 +822,7 @@ struct DisplayView: UIViewRepresentable {
         override func becomeFirstResponder() -> Bool {
             let became = super.becomeFirstResponder()
             placeFoldBar()
+            if became { keyBar.refreshPaste() }
             return became
         }
 

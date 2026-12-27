@@ -34,21 +34,9 @@ struct PanelPasteButton: View {
         let revision = slot.revision
         let width = min(side, max(36, side * 0.9))
         let height = min(side, max(34, side * 0.82))
+        // A single visible control per slot. Never crossfade or put a second
+        // glyph underneath the system paste button.
         ZStack {
-            // Fixed underlay, independent of the lifetime of the system button.
-            // Never put an overlay, gesture or transparent proxy over UIPasteControl.
-            Image(systemName: "doc.on.clipboard")
-                .font(.system(size: min(17, side * 0.41), weight: .medium))
-                .foregroundStyle(.white.opacity(0.78))
-                .frame(width: width * 0.9, height: height * 0.9)
-                .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 9))
-                .allowsHitTesting(false)
-                .accessibilityLabel("Paste from iPad")
-                .accessibilityValue("No text available")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityHidden(slot.available)
-                .disabled(true)
-
             if slot.available {
                 NativePanelPaste { text in
                     guard ready, slot.accepts(revision, display: display) else { return }
@@ -56,28 +44,52 @@ struct PanelPasteButton: View {
                 }
                 .id(revision)
                 .frame(width: width, height: height)
+                .transition(.identity)
+            } else {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: min(17, side * 0.41), weight: .medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(width: width, height: height)
+                    .allowsHitTesting(false)
+                    .accessibilityLabel("Paste from iPad")
+                    .accessibilityValue("No text available")
+                    .accessibilityAddTraits(.isButton)
+                    .disabled(true)
+                    .transition(.identity)
             }
         }
+        .transaction { $0.animation = nil }
         .frame(width: side, height: side)
         .onChange(of: phase) { _, _ in rearm() }
         .onChange(of: display) { _, _ in rearm() }
         .onChange(of: enabled) { _, _ in rearm() }
-        .onReceive(Self.lifecycle) { _ in rearm() }
+        .onReceive(Self.lifecycle) { note in
+            switch note.name {
+            case UIApplication.willResignActiveNotification, UIApplication.protectedDataWillBecomeUnavailableNotification:
+                slot.detach()
+            case UIPasteboard.changedNotification:
+                slot.detach()
+                rearm()
+            default:
+                rearm()
+            }
+        }
+        .onAppear { rearm() }
         .task(id: cycle) { await restore(cycle) }
         .onDisappear { slot.detach() }
     }
 
     private func rearm() {
-        slot.detach()
+        slot.refresh(display: display, active: ready, hasText: UIPasteboard.general.hasStrings)
         cycle &+= 1
     }
 
     private func restore(_ expected: UInt) async {
-        // Activation and protected-data notifications can arrive in either
-        // order. Wait for the scene to settle, retry once if metadata is late.
+        // Retry only when the clipboard was not ready at presentation.
+        guard ready, !slot.available else { return }
         for delay in [140, 540] {
             do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
-            guard !Task.isCancelled, cycle == expected else { return }
+            guard !Task.isCancelled, cycle == expected, ready, !slot.available else { return }
             slot.refresh(display: display, active: ready, hasText: UIPasteboard.general.hasStrings)
             if slot.available { return }
         }
@@ -95,7 +107,7 @@ private struct NativePanelPaste: UIViewRepresentable {
     func makeUIView(context: Context) -> UIPasteControl {
         let config = UIPasteControl.Configuration()
         config.displayMode = .iconOnly
-        config.baseBackgroundColor = UIColor(red: 0.06, green: 0.36, blue: 0.78, alpha: 1)
+        config.baseBackgroundColor = .clear
         config.baseForegroundColor = .white
         config.cornerStyle = .medium
         let control = UIPasteControl(configuration: config)

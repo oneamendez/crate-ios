@@ -18,8 +18,7 @@ struct TouchOptions: View {
     @AppStorage("crate.touch.panel.size") private var panelSize = PanelConfiguration.defaultSize
     @AppStorage("crate.touch.panel.glass") private var glass = false
     @AppStorage("crate.touch.compact") private var compact = false
-    @AppStorage("crate.touch.x") private var panelX = 0.5
-    @AppStorage("crate.touch.y") private var panelY = 0.0
+    private var panelAnchor = PanelAnchor()
     @AppStorage("crate.touch.menu.x") private var menuX = -1.0
     @AppStorage("crate.touch.menu.y") private var menuY = -1.0
     @AppStorage(SettingsKey.menuCorner) private var corner = MenuCorner.bottomTrailing
@@ -77,8 +76,7 @@ struct TouchOptions: View {
                 scroll = 1
                 panelOrder = PanelConfiguration.standard
                 panelSize = PanelConfiguration.defaultSize
-                panelX = 0.5
-                panelY = 0
+                panelAnchor.reset()
                 compact = false
                 glass = false
                 resetMenu()

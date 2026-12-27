@@ -56,6 +56,30 @@ struct PanelPasteChecks {
             slot.refresh(display: new, active: true, hasText: false)
             precondition(!slot.available)
         }
+        // The keyboard may reattach to exactly the same owner after hiding,
+        // toggling its paste key, or switching between the two key rows.
+        for _ in 0..<20 {
+            slot.refresh(display: old, active: true, hasText: true)
+            let pending = slot.revision
+            slot.detach()
+            precondition(!slot.accepts(pending, display: old))
+            slot.refresh(display: old, active: true, hasText: true)
+            precondition(!slot.accepts(pending, display: old))
+            precondition(slot.accepts(slot.revision, display: old))
+            precondition(!slot.accepts(slot.revision, display: new))
+        }
+        // Attaching the row, becoming first responder and finishing the
+        // keyboard animation may all report the same ready clipboard.
+        let displayed = slot.revision
+        for _ in 0..<20 {
+            slot.refresh(display: old, active: true, hasText: true)
+            precondition(slot.accepts(displayed, display: old))
+        }
+        slot.detach() // replacing text must also invalidate the old request
+        slot.refresh(display: old, active: true, hasText: true)
+        precondition(!slot.accepts(displayed, display: old))
+        slot.refresh(display: old, active: false, hasText: forbidden())
+        precondition(!slot.available)
         withExtendedLifetime((first, second)) {}
         print("Panel paste state checks passed")
     }

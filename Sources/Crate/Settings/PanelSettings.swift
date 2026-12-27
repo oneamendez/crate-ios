@@ -49,8 +49,7 @@ struct PanelSettings: View {
     @AppStorage("crate.touch.vertical") private var vertical = false
     @AppStorage("crate.touch.opacity") private var opacity = 0.4
     @AppStorage("crate.touch.compact") private var compact = false
-    @AppStorage("crate.touch.x") private var x = 0.5
-    @AppStorage("crate.touch.y") private var y = 0.0
+    private var anchor = PanelAnchor()
 
     private var config: PanelConfiguration { PanelConfiguration(saved) }
 
@@ -71,13 +70,14 @@ struct PanelSettings: View {
                 .onMove { offsets, target in
                     var next = config
                     next.move(from: offsets, to: target)
+                    anchor.forgetSlot()
                     saved = next.encoded
                     compact = false
                 }
             } header: {
                 Text("Order and Visibility")
             } footer: {
-                Text("Drag the handle on the right to move a row. Tap the eye to hide or show a button. The order applies to both orientations.")
+                Text("Drag the handle on the right to move a row. Tap the eye to hide or show a button. At the screen edge, the other buttons expand around the arrow so it stays in place.")
             }
             Section {
                 if #available(iOS 26.0, *) {
@@ -103,7 +103,7 @@ struct PanelSettings: View {
                 Text("Drag any button to move the panel. Its position and settings are saved automatically.")
             }
             Section {
-                Button("Move Panel to Top") { x = 0.5; y = 0; compact = false }
+                Button("Move Panel to Top") { anchor.reset(); compact = false }
                 Button("Reset Panel Settings") {
                     saved = PanelConfiguration.standard
                     size = PanelConfiguration.defaultSize
@@ -111,8 +111,7 @@ struct PanelSettings: View {
                     opacity = 0.4
                     vertical = false
                     compact = false
-                    x = 0.5
-                    y = 0
+                    anchor.reset()
                 }
             }
         }
@@ -133,6 +132,7 @@ struct PanelSettings: View {
             Button {
                 var next = config
                 next.toggle(item)
+                anchor.forgetSlot()
                 saved = next.encoded
                 compact = false
             } label: {
