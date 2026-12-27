@@ -4,66 +4,50 @@
 
 import SwiftUI
 
-/// The one control on a VM's screen in full screen: a round button in a
-/// corner of `area` whose menu has what the bar has. A drag moves it to
-/// another corner, out of the way of what the guest's desktop has there; the
-/// corner it's left in is kept for every VM.
+/// A freely movable native menu, shared by every VM.
 struct MachineMenuButton<Items: View>: View {
-    /// Where it goes: the safe area, or the part of it above the fold.
+    /// The safe area, or the portion above a display fold.
     let area: CGRect
     @ViewBuilder let items: () -> Items
 
     @AppStorage(SettingsKey.menuCorner) private var corner = MenuCorner.bottomTrailing
-    /// How far the finger has moved it. Back to nothing when the drag ends,
-    /// or when the system cancels it (Control Center, a call), so it never
-    /// stays stuck off its corner.
-    @GestureState(resetTransaction: Transaction(animation: .snappy)) private var offset = CGSize.zero
-    private var isDragging: Bool { offset != .zero }
-
-    /// The button's size, and how far it keeps from the area's edges.
-    private static var size: CGFloat { 44 }
-    private static var margin: CGFloat { 12 }
+    @AppStorage("crate.touch.menu.x") private var x = -1.0
+    @AppStorage("crate.touch.menu.y") private var y = -1.0
+    @GestureState private var offset: CGSize? = nil
 
     var body: some View {
-        Menu {
-            items()
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: Self.size, height: Self.size)
-                .background {
-                    Circle().fill(.black.opacity(0.35))
+        let layout = MenuPosition(area: area, x: x, y: y, leading: corner.isLeading, top: corner.isTop)
+        if layout.side > 0 {
+            // Keep the gesture enabled on the parent while cancelling the menu press.
+            ZStack {
+                Menu {
+                    items()
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: min(18, layout.side * 0.41), weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: layout.side, height: layout.side)
+                        .background { Circle().fill(.black.opacity(0.35)) }
+                        .glassCircle()
+                        .opacity(offset == nil ? 0.75 : 1)
+                        .contentShape(Circle())
                 }
-                .glassCircle()
-                .opacity(isDragging ? 1 : 0.75)
-                .contentShape(Circle())
+                .accessibilityLabel("VM Menu")
+                .disabled(offset != nil)
+            }
+            .contentShape(Circle())
+            .highPriorityGesture(move(layout))
+            .position(layout.center(by: offset ?? .zero))
         }
-        .accessibilityLabel("VM Menu")
-        .highPriorityGesture(move)
-        .position(place(corner))
-        .offset(offset)
     }
 
-    /// The centre of the button in `corner`.
-    private func place(_ corner: MenuCorner) -> CGPoint {
-        let inset = Self.margin + Self.size / 2
-        return CGPoint(x: corner.isLeading ? area.minX + inset : area.maxX - inset,
-                       y: corner.isTop ? area.minY + inset : area.maxY - inset)
-    }
-
-    /// Follows the finger, then settles in the corner nearest where a flick
-    /// would have taken it: the corner and the offset's reset animate
-    /// together, from under the finger to there.
-    private var move: some Gesture {
-        DragGesture(minimumDistance: 8)
-            .updating($offset) { value, offset, _ in offset = value.translation }
+    private func move(_ layout: MenuPosition) -> some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .global)
+            .updating($offset) { value, state, _ in state = value.translation }
             .onEnded { value in
-                let from = place(corner)
-                let to = CGPoint(x: from.x + value.predictedEndTranslation.width,
-                                 y: from.y + value.predictedEndTranslation.height)
-                let next = MenuCorner(isTop: to.y < area.midY, isLeading: to.x < area.midX)
-                withAnimation(.snappy) { corner = next }
+                let drop = layout.fractions(by: value.translation)
+                x = drop.x
+                y = drop.y
             }
     }
 }
@@ -80,7 +64,7 @@ private extension View {
     }
 }
 
-/// Where MachineMenuButton sits, kept in SettingsKey.menuCorner.
+/// Legacy position used until the first drag or after resetting the saved position.
 enum MenuCorner: String {
     case topLeading
     case topTrailing

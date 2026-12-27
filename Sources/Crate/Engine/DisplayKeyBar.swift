@@ -19,6 +19,37 @@ import UIKit
 final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
     /// A key went down or came up.
     var onKey: ((UInt16, Bool) -> Void)?
+    var onPaste: ((String) -> Void)?
+    private let pasteTarget = KeyPasteTarget()
+    private var pasteControl: UIPasteControl?
+    var showsPaste = false {
+        didSet {
+            guard showsPaste != oldValue else { return }
+            if showsPaste {
+                let config = UIPasteControl.Configuration()
+                config.displayMode = .iconOnly
+                config.baseBackgroundColor = Self.darkKeyColor
+                config.baseForegroundColor = Self.labelColor
+                config.cornerStyle = .small
+                let control = UIPasteControl(configuration: config)
+                control.accessibilityLabel = "Paste from iPad"
+                pasteTarget.deliver = { [weak self] text in
+                    guard let self, self.showsPaste, self.window != nil else { return }
+                    self.unlatch()
+                    self.onPaste?(text)
+                }
+                control.target = pasteTarget
+                addSubview(control)
+                pasteControl = control
+            } else {
+                pasteTarget.cancel()
+                pasteControl?.removeFromSuperview()
+                pasteControl = nil
+            }
+            setNeedsLayout()
+        }
+    }
+
     /// The keyboard should go away.
     var onDismiss: (() -> Void)?
     /// The console's row: a symbol key's text, for its terminal to type. Nil
@@ -109,18 +140,14 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
         let dismiss = makeButton(title: nil, icon: "keyboard.chevron.compact.down", dark: true)
         dismiss.addTarget(self, action: #selector(dismissKeyboard), for: .touchUpInside)
         dismiss.accessibilityLabel = "Hide Keyboard"
-        trailing = [
-            key(icon: "arrow.left", dark: false, codes: [105]),
-            key(icon: "arrow.down", dark: false, codes: [108]),
-            key(icon: "arrow.up", dark: false, codes: [103]),
-            key(icon: "arrow.right", dark: false, codes: [106]),
-            Key(button: dismiss, codes: nil),
-        ]
+        trailing = KeyRowLayout.arrows.map { arrow in
+            let item = key(icon: arrow.icon, dark: false, codes: [arrow.code])
+            item.button.accessibilityLabel = arrow.label
+            return item
+        }
+        trailing.append(Key(button: dismiss, codes: nil))
         controlButton.accessibilityLabel = "Control"
         superButton.accessibilityLabel = "Super"
-        for (key, name) in zip(trailing, ["Left", "Down", "Up", "Right"]) {
-            key.button.accessibilityLabel = name
-        }
         for key in leading + symbols + functionKeys + trailing {
             addSubview(key.button)
         }
@@ -182,6 +209,7 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
     /// Lets go of anything still held, as when the keyboard goes away
     /// mid-press.
     func releaseAll() {
+        pasteTarget.cancel()
         for (_, pressed) in held {
             for code in pressed.reversed() { onKey?(code, false) }
         }
@@ -198,11 +226,14 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
     /// there rather than leaving a gap.
     override func layoutSubviews() {
         super.layoutSubviews()
-        let pad: CGFloat = 4
-        let height = bounds.height - 8
+        let height = max(0, bounds.height - 8)
         let narrow = bounds.width < 380
         let phone = UIDevice.current.userInterfaceIdiom == .phone
-        let minimum: CGFloat = narrow ? 24 : (phone ? 28 : 36)
+        let layout = KeyRowLayout(width: bounds.width, phone: phone,
+                                  required: leading.count + trailing.count + (showsPaste ? 1 : 0),
+                                  symbols: symbols.count, functions: functionKeys.count)
+        let minimum = layout.functionWidth
+        let pad = layout.gap
 
         // Narrow screens swap the Esc and Ctrl labels for symbols, as SwiftTerm does.
         if narrow != labelsAreNarrow {
@@ -211,15 +242,14 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
             setLabel(controlButton, title: narrow ? nil : "ctrl", icon: narrow ? "control" : nil)
         }
 
-        let fixed = leading + symbols + trailing
-        let fixedWidth = CGFloat(fixed.count) * (minimum + pad) + pad
-        let spare = max(0, bounds.width - fixedWidth)
-        let fitting = min(functionKeys.count, Int(spare / (minimum + pad)))
-        let leftover = spare - CGFloat(fitting) * (minimum + pad)
-        let wide = minimum + leftover / CGFloat(fixed.count)
+        let fitting = layout.functionCount
+        let wide = layout.keyWidth
+        for (index, item) in symbols.enumerated() {
+            item.button.isHidden = index >= layout.symbolCount
+        }
 
         var x = pad
-        for key in leading + symbols {
+        for key in leading + Array(symbols.prefix(layout.symbolCount)) {
             key.button.frame = CGRect(x: x, y: 4, width: wide, height: height)
             x += wide + pad
         }
@@ -234,6 +264,7 @@ final class DisplayKeyBar: UIInputView, UIInputViewAudioFeedback {
             key.button.frame = CGRect(x: right - wide, y: 4, width: wide, height: height)
             right -= wide + pad
         }
+        pasteControl?.frame = CGRect(x: right - wide, y: 4, width: wide, height: height)
     }
 
     // MARK: - Appearance
@@ -291,6 +322,30 @@ private final class KeyButton: UIButton {
             backgroundColor = window?.tintColor ?? .systemBlue
         } else {
             backgroundColor = isHighlighted ? restingColor.withAlphaComponent(0.6) : restingColor
+        }
+    }
+}
+
+/// Keep the system paste target local to this row. Discard delayed results
+/// when the keyboard closes or a more recent request supersedes this one.
+@MainActor
+private final class KeyPasteTarget: NSObject, UIPasteConfigurationSupporting {
+    var pasteConfiguration: UIPasteConfiguration? = UIPasteConfiguration(forAccepting: NSString.self)
+    var deliver: ((String) -> Void)?
+    private var generation = 0
+
+    func cancel() { generation &+= 1 }
+
+    func paste(itemProviders: [NSItemProvider]) {
+        guard let item = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return }
+        cancel()
+        let request = generation
+        item.loadObject(ofClass: NSString.self) { [weak self] value, _ in
+            guard let text = value as? String else { return }
+            Task { @MainActor in
+                guard let self, self.generation == request else { return }
+                self.deliver?(text)
+            }
         }
     }
 }

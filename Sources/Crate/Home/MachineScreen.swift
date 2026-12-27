@@ -26,6 +26,14 @@ struct MachineScreen: View {
     @State private var fullScreen = true
     @State private var showing = Showing.display
     @State private var showsKeyboard = false
+    @Environment(\.scenePhase) private var vmScene
+    @AppStorage("crate.localTrackpad") private var localPad = false
+    @AppStorage("crate.touch.panel.enabled") private var panelEnabled = false
+    @State private var guestPaste = GuestPaste()
+    @State private var showTouchOptions = false
+    @State private var showPanelSettings = false
+    @AppStorage("crate.touch.menu.x") private var menuX = -1.0
+    @AppStorage("crate.touch.menu.y") private var menuY = -1.0
     @State private var hasPicture = false
     /// The guest restarted and the VM is starting again, until the new boot
     /// draws: the display says so.
@@ -81,6 +89,22 @@ struct MachineScreen: View {
                 .overlay {
                     if isFullScreen { menuButton }
                 }
+                .overlay {
+                    if showing == .display && hasPicture && isThisMachine && runner.isRunning {
+                        ZStack {
+                            if panelEnabled {
+                                PadBar(keyboard: $showsKeyboard, pad: $localPad,
+                                       bridge: runner.display, paste: guestPaste, editPanel: editPanel)
+                            } else if !guestPaste.notice.isEmpty {
+                                PasteStatus(paste: guestPaste)
+                                    .padding(.top, 8)
+                                    .frame(maxHeight: .infinity, alignment: .top)
+                            }
+                            FloatingKeyboardButton(keyboard: $showsKeyboard)
+                        }
+                        .onDisappear { guestPaste.cancelPaste() }
+                    }
+                }
                 .background(Color.black.ignoresSafeArea())
                 .modifier(MachineTitle(title: "\(machine.name) \(machine.version)"))
                 .navigationBarTitleDisplayMode(.inline)
@@ -122,8 +146,29 @@ struct MachineScreen: View {
             }
         }
         .onChange(of: hasPicture) { _, has in if has { isRestarting = false } }
+        .onChange(of: vmScene) { _, phase in
+            if phase != .active { guestPaste.cancelPaste() }
+        }
         .modifier(FollowsHinge(folds: $folds, isOpen: $isOpen))
         .task(id: jit.isOn) { boot() }
+        .sheet(isPresented: $showPanelSettings) {
+            NavigationStack {
+                PanelSettings().toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showPanelSettings = false }
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showTouchOptions) {
+            NavigationStack {
+                TouchOptions().toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showTouchOptions = false }
+                    }
+                }
+            }
+        }
         .sheet(isPresented: Bindable(jit).showingSetup) {
             JITSetupView()
                 .environment(jit)
@@ -173,11 +218,15 @@ struct MachineScreen: View {
                 if #available(iOS 27.0, *) {
                     keyboardItem.visibilityPriority(.high)
                     ToolbarOverflowMenu {
+                        touchMenuItems
                         screenshotButton
                         fullScreenButton
                     }
                 } else {
                     keyboardItem
+                    ToolbarItem(placement: .secondaryAction) {
+                        Menu("Controls") { touchMenuItems }
+                    }
                     ToolbarItem(placement: .secondaryAction) { screenshotButton }
                     ToolbarItem(placement: .secondaryAction) { fullScreenButton }
                 }
@@ -199,6 +248,21 @@ struct MachineScreen: View {
         }
     }
 
+    private func editPanel() {
+        showsKeyboard = false
+        showPanelSettings = true
+    }
+
+    @ViewBuilder
+    private var touchMenuItems: some View {
+        Button("Panel Settings", systemImage: "slider.horizontal.3", action: editPanel)
+        Toggle("Trackpad Mode", systemImage: "hand.draw", isOn: $localPad)
+        Button("Touch Controls", systemImage: "slider.horizontal.3") {
+            showsKeyboard = false
+            showTouchOptions = true
+        }
+    }
+
     private var screenshotButton: some View {
         Button("Take Screenshot", systemImage: "camera.viewfinder", action: takeScreenshot)
             .disabled(!hasPicture)
@@ -210,7 +274,7 @@ struct MachineScreen: View {
         }
     }
 
-    /// Full screen's one control, in a corner of the safe area or, with
+    /// The native menu moves freely inside the safe area or, with
     /// iPhone Duo folded like a laptop, of the part of it above the fold,
     /// where the VM's screen is.
     private var menuButton: some View {
@@ -230,6 +294,7 @@ struct MachineScreen: View {
             withAnimation { fullScreen = false }
         }
         if showing == .display {
+            touchMenuItems
             Button(showsKeyboard ? "Hide Keyboard" : "Show Keyboard",
                    systemImage: showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
                 showsKeyboard.toggle()
@@ -341,8 +406,8 @@ struct MachineScreen: View {
     private var display: some View {
         GeometryReader { proxy in
             let open = Self.aboveFold(in: proxy, after: folds)
-            DisplayView(bridge: runner.display, showsKeyboard: $showsKeyboard,
-                        hasPicture: $hasPicture, openRegion: open,
+            DisplayView(bridge: runner.display, guestPaste: guestPaste, showsKeyboard: $showsKeyboard,
+                        localPad: localPad, hasPicture: $hasPicture, openRegion: open,
                         keysTop: Self.laptopFold(in: proxy, after: folds)?.maxY)
                 .onChange(of: open) { _, open in
                     foldedLikeLaptop = open != nil
@@ -510,7 +575,11 @@ struct MachineScreen: View {
     /// The thumbnail's corner: the bottom-left one, unless full screen's
     /// button is there.
     private var thumbnailOnTrailing: Bool {
-        isFullScreen && menuCorner == .bottomLeading
+        guard isFullScreen else { return false }
+        if (0.0...1.0).contains(menuX) && (0.0...1.0).contains(menuY) {
+            return menuX <= 0.5 && menuY > 0.5
+        }
+        return menuCorner == .bottomLeading
     }
 
     private func boot() {
