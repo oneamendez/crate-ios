@@ -36,6 +36,12 @@ struct Machine: Identifiable, Codable, Hashable {
     /// When its card's preview (GuestFiles.preview) was last saved; nil
     /// before it has been stopped from its screen.
     var previewDate: Date?
+    /// Older VMs have no swap preference and keep their original boot.
+    var swap: SwapPlan?
+
+    var supportsSwap: Bool {
+        architecture == "arm64" && SwapPlan.supports(imageID: imageID, commandLine: cmdline)
+    }
 
     var isFullWidthInLandscape: Bool { fullWidthInLandscape ?? true }
 

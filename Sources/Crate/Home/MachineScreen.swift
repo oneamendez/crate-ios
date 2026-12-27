@@ -226,6 +226,9 @@ struct MachineScreen: View {
     /// bottom lists them upwards, so Stop is furthest from the finger there.
     @ViewBuilder
     private var menuItems: some View {
+        if let status = runner.swapStatus {
+            Text(status)
+        }
         Button("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left") {
             withAnimation { fullScreen = false }
         }

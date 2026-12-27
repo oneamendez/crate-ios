@@ -33,6 +33,9 @@ final class MachineRunner {
     let console = ConsoleBridge()
     let display = DisplayBridge()
     private var machine: OpaquePointer?
+    /// Keep the file locked until crate has closed the block device.
+    @ObservationIgnored private var swapDisk: SwapDisk?
+    private(set) var swapStatus: String?
     /// What the VM was started from, to start it again when its guest
     /// restarts (`stopped`).
     private var current: (vm: Machine, region: crate_code_region)?
@@ -95,6 +98,8 @@ final class MachineRunner {
             crate_machine_free(old)
             machine = nil
         }
+        swapDisk = nil
+        swapStatus = nil
         // Set before the checks, so a VM that can't start shows why on its
         // screen (MachineScreen shows this runner's phase only for its VM).
         machineID = vm.id
@@ -119,24 +124,51 @@ final class MachineRunner {
                      + "code \(region.size >> 20) MiB; \(settings.commandLine)")
         let console = self.console
         let display = self.display
+        let swapPlan = vm.supportsSwap ? (vm.swap ?? SwapPlan()) : nil
+        let directory = files.directory
         let context = Unmanaged.passUnretained(self).toOpaque()
         Task.detached(priority: .userInitiated) {
             let started = Date.now
-            let result = Self.create(settings, region: region, console: console, display: display, context: context)
+            let disk: SwapDisk?
+            do {
+                disk = try swapPlan?.prepare(in: directory, memoryMiB: settings.memoryMiB)
+            } catch {
+                AppLog.write("swap: skipped temporary disk: " + error.localizedDescription)
+                disk = nil
+            }
+            let first = Self.create(settings, region: region, console: console, display: display,
+                                    context: context, swap: disk)
+            let result: Created
+            if disk != nil, case .failure(let message) = first {
+                // Both add_disk and machine_create can reject a disk. Retry once
+                // with a fresh config and the original command line, before start.
+                AppLog.write("swap: retrying without temporary disk: " + message)
+                result = Self.create(settings, region: region, console: console, display: display,
+                                     context: context, swap: nil)
+            } else {
+                result = first
+            }
             await MainActor.run {
                 switch result {
-                case .success(let made) where self.stopRequested:
+                case .success(let made, _) where self.stopRequested:
                     // Stopped while it was being made: it never starts.
                     self.stopRequested = false
                     crate_machine_free(made)
                     AppLog.write("vm: stopped while it was being created")
                     self.phase = .stopped("The VM was stopped.")
-                case .success(let made):
+                case .success(let made, let swap):
                     self.machine = made
                     console.attach(machine: made)
                     display.attach(machine: made)
                     if crate_machine_start(made) == CRATE_OK {
                         AppLog.write(String(format: "vm: running, created in %.2f s", Date.now.timeIntervalSince(started)))
+                        self.swapDisk = swap
+                        if let swap {
+                            self.swapStatus = "Swap disk attached: \(swap.sizeMiB) MiB"
+                            AppLog.write("swap: attached \(swap.sizeMiB) MiB, " + swap.arguments)
+                        } else if let swapPlan, swapPlan.mode != .off {
+                            self.swapStatus = "Swap disk unavailable. Check storage and the log."
+                        }
                         self.phase = .running
                         self.memoryLog.start()
                         #if DEBUG
@@ -272,13 +304,14 @@ final class MachineRunner {
     }
 
     private enum Created {
-        case success(OpaquePointer)
+        case success(OpaquePointer, SwapDisk?)
         case failure(String)
     }
 
     nonisolated private static func create(_ settings: Settings, region: crate_code_region,
                                            console: ConsoleBridge, display: DisplayBridge,
-                                           context: UnsafeMutableRawPointer) -> Created {
+                                           context: UnsafeMutableRawPointer, swap: SwapDisk?) -> Created {
+        let commandLine = settings.commandLine + (swap.map { " " + $0.arguments } ?? "")
         guard let config = crate_config_new("virt") else { return .failure("crate doesn't know the virt board.") }
         defer { crate_config_free(config) }
         func check(_ status: crate_status, _ what: String) -> String? {
@@ -291,11 +324,15 @@ final class MachineRunner {
             { check(crate_config_set_jit_region(config, region.executable, region.writable, region.size), "the code region") },
             { check(crate_config_set_kernel(config, settings.kernel), "the kernel") },
             { check(crate_config_set_initrd(config, settings.initrd), "the initrd") },
-            { check(crate_config_set_cmdline(config, settings.commandLine), "the kernel command line") },
+            { check(crate_config_set_cmdline(config, commandLine), "the kernel command line") },
             { check(crate_config_add_disk(config, settings.disk, 0), "the disk") },
             {
                 guard let seed = settings.seed else { return nil }
                 return check(crate_config_add_disk(config, seed, CRATE_DISK_READ_ONLY), "the first-boot settings")
+            },
+            {
+                guard let swap else { return nil }
+                return check(crate_config_add_disk(config, swap.path, 0), "the temporary swap disk")
             },
             {
                 var network: UInt32 = 0
@@ -331,7 +368,7 @@ final class MachineRunner {
         var made: OpaquePointer?
         if let failure = check(crate_machine_create(config, &made), "to create the VM") { return .failure(failure) }
         guard let made else { return .failure("crate made no VM.") }
-        return .success(made)
+        return .success(made, swap)
     }
 
     private func stopped(_ reason: crate_stop_reason, error: String?) {
@@ -357,6 +394,8 @@ final class MachineRunner {
             self.machine = nil
             AppLog.write("vm: freed, footprint \(MemoryReport().footprint >> 20) MiB")
         }
+        swapDisk = nil
+        swapStatus = nil
         // The guest asked to restart, as a reboot does: the same VM starts
         // again, on the same screen. The old machine is freed first, so
         // memory never holds two.
