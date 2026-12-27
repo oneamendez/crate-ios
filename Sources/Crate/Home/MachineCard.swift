@@ -13,6 +13,16 @@ struct MachineCard: View {
     let onStart: () -> Void
     let onEditSettings: () -> Void
     let onDelete: () -> Void
+    @State private var allocation: DiskAllocation?
+
+    private var diskLabel: String {
+        if let allocation { return allocation.label }
+        // Only --samples has a screenshot asset and no real disk.
+        if machine.screenshot != nil {
+            return "\(machine.diskUsedGB.formatted(.number.precision(.fractionLength(1)))) of \(machine.diskGB) GB"
+        }
+        return "Unavailable"
+    }
 
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -25,13 +35,15 @@ struct MachineCard: View {
                 VStack(spacing: 14) {
                     screenshot
                         .aspectRatio(16 / 10, contentMode: .fit)
-                    details(specs: MachineSpecs(machine: machine), wide: false)
+                    details(specs: MachineSpecs(machine: machine, diskLabel: diskLabel), wide: false)
                 }
                 .padding(14)
             } else {
                 sized
             }
         }
+        // Refresh on return from the full-screen VM, even without a new preview.
+        .onAppear { allocation = DiskAllocation(at: GuestFiles(for: machine).disk) }
         // Secondary on the page's primary grouped background, as the HIG's
         // colour hierarchy has it.
         .background(Color(.secondarySystemGroupedBackground),
@@ -57,12 +69,12 @@ struct MachineCard: View {
                     // too short for the whole grid; it then shrinks to one row,
                     // and failing that to one line of figures.
                     ViewThatFits(in: .vertical) {
-                        details(specs: MachineSpecs(machine: machine), wide: true)
-                        details(specs: MachineSpecs(machine: machine, rows: 1), wide: true)
-                        details(specs: MachineSpecLine(machine: machine), wide: true)
+                        details(specs: MachineSpecs(machine: machine, diskLabel: diskLabel), wide: true)
+                        details(specs: MachineSpecs(machine: machine, diskLabel: diskLabel, rows: 1), wide: true)
+                        details(specs: MachineSpecLine(machine: machine, diskLabel: diskLabel), wide: true)
                     }
                 } else {
-                    details(specs: MachineSpecs(machine: machine), wide: false)
+                    details(specs: MachineSpecs(machine: machine, diskLabel: diskLabel), wide: false)
                 }
             }
             .padding(14)
@@ -205,6 +217,7 @@ struct MachineScreenshot: View {
 /// The VM's configuration as a grid of small tiles.
 struct MachineSpecs: View {
     let machine: Machine
+    let diskLabel: String
     /// One row is CPUs, memory and disk; two add desktop, display and last used.
     var rows = 2
 
@@ -221,8 +234,7 @@ struct MachineSpecs: View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
             SpecTile(title: "CPUs", systemImage: "cpu", value: "\(machine.cpuCount) cores")
             SpecTile(title: "Memory", systemImage: "memorychip", value: "\(machine.memoryGB) GB")
-            SpecTile(title: "Disk", systemImage: "internaldrive",
-                     value: "\(machine.diskUsedGB.formatted(.number.precision(.fractionLength(1)))) of \(machine.diskGB) GB")
+            SpecTile(title: "Disk image", systemImage: "internaldrive", value: diskLabel)
             if rows > 1 {
                 SpecTile(title: "Desktop", systemImage: "macwindow", value: machine.desktop)
                 SpecTile(title: "Display", systemImage: "display", value: machine.display)
@@ -235,9 +247,10 @@ struct MachineSpecs: View {
 /// The figures on one line, for a card too short for ``MachineSpecs``.
 struct MachineSpecLine: View {
     let machine: Machine
+    let diskLabel: String
 
     var body: some View {
-        Text("\(Image(systemName: "cpu")) \(machine.cpuCount)   \(Image(systemName: "memorychip")) \(machine.memoryGB) GB   \(Image(systemName: "internaldrive")) \(machine.diskGB) GB   \(Image(systemName: "macwindow")) \(machine.desktop)")
+        Text("\(Image(systemName: "cpu")) \(machine.cpuCount)   \(Image(systemName: "memorychip")) \(machine.memoryGB) GB   \(Image(systemName: "internaldrive")) \(diskLabel)   \(Image(systemName: "macwindow")) \(machine.desktop)")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .lineLimit(2)
