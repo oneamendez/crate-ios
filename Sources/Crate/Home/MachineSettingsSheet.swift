@@ -31,6 +31,10 @@ struct MachineSettingsSheet: View {
                     Text(memoryFooter)
                 }
 
+                if current.supportsSwap {
+                    SwapSection(plan: swapPlan, memoryGB: current.memoryGB)
+                }
+
                 Section {
                     Toggle("Vulkan on the GPU", isOn: venus)
                 } header: {
@@ -82,6 +86,16 @@ struct MachineSettingsSheet: View {
             set: { gb in
                 var changed = current
                 changed.memoryGB = gb
+                store.update(changed)
+            })
+    }
+
+    private var swapPlan: Binding<SwapPlan> {
+        Binding(
+            get: { current.swap ?? SwapPlan() },
+            set: { plan in
+                var changed = current
+                changed.swap = plan
                 store.update(changed)
             })
     }
