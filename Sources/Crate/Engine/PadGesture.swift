@@ -20,6 +20,23 @@ struct PadTuning {
     }
 }
 
+/// One-finger primary-button hold. The slider and stored value use milliseconds.
+struct PadHold: Equatable {
+    static let enabledKey = "crate.touch.hold.enabled"
+    static let delayKey = "crate.touch.hold.delayMS"
+    static let defaultDelay = 500.0
+    static let delays = 200.0...1500.0
+    static let step = 50.0
+
+    var enabled = false
+    var delayMS = PadHold.defaultDelay
+
+    var seconds: TimeInterval {
+        let delay = delayMS.isFinite ? delayMS : Self.defaultDelay
+        return min(Self.delays.upperBound, max(Self.delays.lowerBound, delay)) / 1000
+    }
+}
+
 struct PadGesture {
     enum Action: Equatable {
         case click(UInt32, CGPoint)
@@ -41,9 +58,23 @@ struct PadGesture {
     private var tapAllowed = false
     private var relative = true
     private static let tapLimit = 0.35
+    private(set) var holdDeadline: TimeInterval?
+
+    /// Once the primary button is down, a lift releases it without another click.
+    /// Mark movement as started so direct mode never sends a second down.
+    mutating func fireHold(at time: TimeInterval) -> [Action] {
+        guard let deadline = holdDeadline, time >= deadline,
+              fingers == 1, !finishing, !moving, !holding else { return [] }
+        holdDeadline = nil
+        tapAllowed = false
+        moving = true
+        holding = true
+        return [.down(anchor)]
+    }
 
     mutating func add(count: Int, at point: CGPoint, time: TimeInterval,
-                      trackpad: Bool) -> [Action] {
+                      trackpad: Bool, hold: PadHold = PadHold()) -> [Action] {
+        holdDeadline = nil
         guard !finishing else { tapAllowed = false; return [] }
         // A third finger brushing the surface during a scroll must not grab a window.
         if holding || (moving && fingers == 2) || count > 3 || count <= fingers {
@@ -55,6 +86,7 @@ struct PadGesture {
             start = time
             relative = trackpad
             tapAllowed = true
+            if count == 1 && hold.enabled { holdDeadline = time + hold.seconds }
         }
         // Never translate the jump in centroid when another finger lands.
         fingers = count
@@ -68,10 +100,13 @@ struct PadGesture {
 
     mutating func move(to point: CGPoint, time: TimeInterval, tuning: PadTuning = PadTuning()) -> [Action] {
         guard !finishing, fingers > 0 else { return [] }
+        // The first move after the deadline can arrive ahead of the scheduled wake.
+        let beganHold = fireHold(at: time)
         let first = !moving
         if first {
             let slop: CGFloat = fingers == 3 ? max(1, min(8, tuning.threshold)) : 6
             guard hypot(point.x - anchor.x, point.y - anchor.y) >= slop else { return [] }
+            holdDeadline = nil
             moving = true
             tapAllowed = false
         }
@@ -79,12 +114,14 @@ struct PadGesture {
         let dt = max(1.0 / 240, time - lastTime)
         lastTime = time
         last = point
-        guard change != .zero else { return [] }
+        guard change != .zero else { return beganHold }
         switch fingers {
         case 1 where relative:
-            return [.move(change, hypot(change.x, change.y) / CGFloat(dt))]
+            let move = Action.move(change, hypot(change.x, change.y) / CGFloat(dt))
+            return beganHold.isEmpty ? [move] : beganHold + [move]
         case 1:
-            // A stationary long press in direct mode should not turn into a drag.
+            if !beganHold.isEmpty { return beganHold + [.absolute(point)] }
+            // Preserve the original direct drag threshold before a hold starts.
             if first && time - start >= Self.tapLimit { finishing = true; return [] }
             holding = true
             return first ? [.down(anchor), .absolute(point)] : [.absolute(point)]
@@ -105,10 +142,13 @@ struct PadGesture {
     }
 
     mutating func lift(remaining: Int, time: TimeInterval) -> [Action] {
-        var result: [Action] = []
+        // The finger may lift after the deadline but before the timer runs.
+        // Honor the event timestamp and release the button exactly once.
+        var result = fireHold(at: time)
+        holdDeadline = nil
         if !finishing {
             finishing = true
-            result = release()
+            result += release()
         }
         // After the first lift, consume the rest of the sequence. No switch
         // from dragging to scrolling, and no left click on the final lift.

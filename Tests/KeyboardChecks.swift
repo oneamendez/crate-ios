@@ -29,9 +29,24 @@ struct KeyboardChecks {
         let folded = CGRect(x: 0, y: 0, width: 1200, height: 400)
         let foldedImage = KeyboardViewport.picture(desktop, in: folded, keyboard: keyboard, accessory: accessory)
         precondition(foldedImage == KeyboardViewport.picture(desktop, in: folded, keyboard: nil))
-        let floating = CGRect(x: 10, y: 15, width: 300, height: 230)
-        let side = KeyboardViewport.picture(desktop, in: screen, keyboard: floating)
-        precondition(side.width >= 880 && side.minX >= floating.maxX && side.maxX <= screen.maxX)
+        // Replay compact -> moving -> docked -> compact. Neither the VM
+        // nor any overlay follows x/y, including a compact keyboard at the edge.
+        let strip = CGRect(x: 0, y: 752, width: 1200, height: 48)
+        let withStrip = KeyboardViewport.picture(desktop, in: screen, keyboard: nil, accessory: strip)
+        for y in [CGFloat(0), 15, 265, 530, 570, 600] {
+            for x in [CGFloat(-40), 0, 360, 900] {
+                let small = CGRect(x: x, y: y, width: 300, height: 230)
+                precondition(KeyboardViewport.bottomInset(in: screen, keyboard: small) == 0)
+                precondition(KeyboardViewport.picture(desktop, in: screen, keyboard: small) == full)
+                precondition(KeyboardViewport.bottomInset(in: screen, keyboard: small, accessory: strip) == 48)
+                precondition(KeyboardViewport.picture(desktop, in: screen, keyboard: small, accessory: strip) == withStrip)
+            }
+        }
+        precondition(KeyboardViewport.bottomInset(in: screen, keyboard: keyboard, accessory: accessory) == 344)
+        precondition(KeyboardViewport.bottomInset(in: screen, keyboard: keyboard.union(accessory), accessory: accessory) == 344)
+        precondition(KeyboardViewport.bottomInset(in: screen, keyboard: keyboard.offsetBy(dx: 0, dy: -100)) == 0)
+        precondition(KeyboardViewport.bottomInset(in: screen, keyboard: nil) == 0)
+        precondition(KeyboardViewport.bottomInset(in: screen, keyboard: screen) == 0)
         let split = CGRect(x: 40, y: 70, width: 650, height: 710)
         let shifted = KeyboardViewport.picture(desktop, in: split, keyboard: keyboard)
         precondition(abs(shifted.midX - split.midX) < 0.001 && shifted.minY >= split.minY)

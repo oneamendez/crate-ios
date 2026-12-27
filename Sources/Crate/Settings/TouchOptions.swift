@@ -7,6 +7,8 @@ import SwiftUI
 struct TouchOptions: View {
     @AppStorage("crate.touch.panel.enabled") private var panelEnabled = false
     @AppStorage("crate.localTrackpad") private var localPad = false
+    @AppStorage(PadHold.enabledKey) private var holdEnabled = false
+    @AppStorage(PadHold.delayKey) private var holdDelay = PadHold.defaultDelay
     @AppStorage("crate.touch.speed.drag") private var drag = 2.0
     @AppStorage("crate.touch.threshold") private var threshold = 2.0
     @AppStorage("crate.touch.speed.cursor") private var cursor = 1.0
@@ -43,6 +45,7 @@ struct TouchOptions: View {
             }
 
             keyboardSection
+            holdSection
 
             Section {
                 speed("Drag Speed", value: $drag, maximum: 4)
@@ -70,6 +73,8 @@ struct TouchOptions: View {
             Button("Reset Touch Controls") {
                 localPad = false
                 panelEnabled = false
+                holdEnabled = false
+                holdDelay = PadHold.defaultDelay
                 drag = 2
                 threshold = 2
                 cursor = 1
@@ -102,6 +107,25 @@ struct TouchOptions: View {
     private func resetButtonPosition() {
         buttonX = KeyboardButtonLayout.defaultX
         buttonY = KeyboardButtonLayout.defaultY
+    }
+
+    private var holdSection: some View {
+        Section {
+            Toggle("Hold Left Button", isOn: $holdEnabled)
+            if holdEnabled {
+                VStack(alignment: .leading) {
+                    let value = "\(Int(holdDelay)) ms"
+                    LabeledContent("Hold Delay", value: value)
+                    Slider(value: $holdDelay, in: PadHold.delays, step: PadHold.step)
+                        .accessibilityLabel("Hold Delay")
+                        .accessibilityValue(value)
+                }
+            }
+        } header: {
+            Label("One Finger", systemImage: "hand.tap")
+        } footer: {
+            Text("In local trackpad mode, hold one finger still to press the left mouse button at the pointer. Move to drag and lift to release.")
+        }
     }
 
     private var keyboardSection: some View {

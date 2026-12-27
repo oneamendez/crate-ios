@@ -22,7 +22,7 @@ struct KeyRowLayout {
         let minimum: CGFloat = width < 380 ? 24 : (phone ? 28 : 36)
         let space = max(0, width)
         let pad = min(4, space / CGFloat(2 * (required + 1)))
-        // The native icon needs more room than a symbol key. Drop optional
+        // Keep the paste key large enough to tap. Drop optional
         // symbols first, then share any remaining shortage with the whole row.
         let extra = hasPaste ? max(0, 36 - minimum) : 0
         let slots = max(0, Int((space - pad - extra) / (minimum + pad)) - required)

@@ -24,7 +24,7 @@ struct KeyRowChecks {
                 }
             }
         }
-        // The disabled cap and the live control use this same rect. The
+        // The paste key always sits before the trailing group. The
         // five trailing keys include the four arrows and dismiss.
         for pixels in 0...1536 {
             for phone in [true, false] {

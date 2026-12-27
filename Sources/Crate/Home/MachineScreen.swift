@@ -30,6 +30,10 @@ struct MachineScreen: View {
     @AppStorage("crate.localTrackpad") private var localPad = false
     @AppStorage("crate.touch.panel.enabled") private var panelEnabled = false
     @State private var guestPaste = GuestPaste()
+    @State private var controlsInset: CGFloat = 0
+    private var overlayInset: CGFloat {
+        showing == .display && showsKeyboard ? controlsInset : 0
+    }
     @State private var showTouchOptions = false
     @State private var showPanelSettings = false
     @AppStorage("crate.touch.menu.x") private var menuX = -1.0
@@ -82,12 +86,11 @@ struct MachineScreen: View {
                 // display moves its picture clear of the keyboard itself
                 // (DisplayView). The console makes room for it, so the line
                 // being typed stays in sight.
-                .ignoresSafeArea(.keyboard, edges: showing == .display ? .all : [])
                 .overlay(alignment: thumbnailOnTrailing ? .bottomTrailing : .bottomLeading) {
                     if let screenshot { thumbnail(screenshot) }
                 }
                 .overlay {
-                    if isFullScreen { menuButton }
+                    if isFullScreen { menuButton.padding(.bottom, overlayInset) }
                 }
                 .overlay {
                     if showing == .display && hasPicture && isThisMachine && runner.isRunning {
@@ -102,9 +105,13 @@ struct MachineScreen: View {
                             }
                             FloatingKeyboardButton(keyboard: $showsKeyboard)
                         }
+                        .padding(.bottom, overlayInset)
                         .onDisappear { guestPaste.cancelPaste() }
                     }
                 }
+                // Include every overlay in the same keyboard-independent layout.
+                // Only DisplayView's measured docked inset moves the controls.
+                .ignoresSafeArea(.keyboard, edges: showing == .display ? .all : [])
                 .background(Color.black.ignoresSafeArea())
                 .modifier(MachineTitle(title: "\(machine.name) \(machine.version)"))
                 .navigationBarTitleDisplayMode(.inline)
@@ -408,7 +415,8 @@ struct MachineScreen: View {
             let open = Self.aboveFold(in: proxy, after: folds)
             DisplayView(bridge: runner.display, guestPaste: guestPaste, showsKeyboard: $showsKeyboard,
                         localPad: localPad, hasPicture: $hasPicture, openRegion: open,
-                        keysTop: Self.laptopFold(in: proxy, after: folds)?.maxY)
+                        keysTop: Self.laptopFold(in: proxy, after: folds)?.maxY,
+                        controlsInset: $controlsInset)
                 .onChange(of: open) { _, open in
                     foldedLikeLaptop = open != nil
                     Self.log(open, in: proxy.size)
