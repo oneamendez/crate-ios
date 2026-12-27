@@ -7,7 +7,66 @@ import CoreGraphics
 
 @main
 struct DragChecks {
+    // Send ten 10-point deltas through the same gesture and gain functions
+    // used by ScreenView. Measure guest pixels before clipping at the edge.
+    static func distance(tuning: PadTuning, duration: TimeInterval, held: Bool = false) -> CGFloat {
+        var gesture = PadGesture()
+        let hold = PadHold(enabled: held)
+        precondition(gesture.add(count: 1, at: .zero, time: 0, trackpad: true, hold: hold).isEmpty)
+        let start = held ? hold.seconds : 0
+        if held { precondition(gesture.fireHold(at: start) == [.down(.zero)]) }
+        var total: CGFloat = 0
+        for i in 1...10 {
+            let point = CGPoint(x: CGFloat(i * 10), y: 0)
+            let time = start + duration * Double(i) / 10
+            let events = gesture.move(to: point, time: time, tuning: tuning)
+            guard events.count == 1, case let .move(delta, speed) = events[0] else {
+                preconditionFailure("Expected a single relative move")
+            }
+            total += delta.x * tuning.gain(speed: speed, dragging: false)
+        }
+        precondition(gesture.lift(remaining: 0, time: start + duration) == (held ? [.up] : []))
+        return total
+    }
+
+    static func checkAcceleration() {
+        var tuning = PadTuning()
+        precondition(!tuning.accelerationEnabled)
+        let external = PadTuning.externalDisplay
+        precondition(external.gain(speed: 100, dragging: false) == 1.5)
+        precondition(external.gain(speed: 2000, dragging: false) == 4.5)
+        for sensitivity in [CGFloat(0.5), 1, 1.5, 3] {
+            tuning.cursor = sensitivity
+            tuning.accelerationEnabled = false
+            let base = sensitivity * 1.5
+            for speed in [CGFloat(0), 150, 650, 1150, 2000] {
+                precondition(tuning.gain(speed: speed, dragging: false) == base)
+            }
+            let slow = distance(tuning: tuning, duration: 1)
+            let fast = distance(tuning: tuning, duration: 0.05)
+            precondition(slow == 100 * base && fast == slow)
+            precondition(distance(tuning: tuning, duration: 1, held: true) == slow)
+            precondition(distance(tuning: tuning, duration: 0.05, held: true) == fast)
+            tuning.accelerationEnabled = true
+            precondition(tuning.gain(speed: 150, dragging: false) == base)
+            precondition(tuning.gain(speed: 650, dragging: false) == 2 * base)
+            precondition(tuning.gain(speed: 1150, dragging: false) == 3 * base)
+            let acceleratedSlow = distance(tuning: tuning, duration: 1)
+            let acceleratedFast = distance(tuning: tuning, duration: 0.05)
+            precondition(acceleratedSlow == slow && acceleratedFast == fast * 3)
+            if sensitivity == 1 {
+                print("100 pt at 100 and 2000 pt/s, acceleration off", slow, fast, "on", acceleratedSlow, acceleratedFast)
+            }
+            for enabled in [false, true] {
+                tuning.accelerationEnabled = enabled
+                precondition(tuning.gain(speed: 0, dragging: true) == 3)
+                precondition(tuning.gain(speed: 2000, dragging: true) == 3)
+            }
+        }
+    }
+
     static func main() {
+        checkAcceleration()
         var g = PadGesture()
         let p = CGPoint(x: 220, y: 145)
         let q = CGPoint(x: 236, y: 133)
@@ -191,6 +250,6 @@ struct DragChecks {
             precondition(end(1, 0.7).isEmpty)
             precondition(end(0, 0.8).isEmpty)
         }
-        print("Trackpad drag, hold, release, cancellation, scroll and click checks passed")
+        print("Acceleration, drag, hold, release, cancellation, scroll and click checks passed")
     }
 }

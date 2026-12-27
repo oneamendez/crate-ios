@@ -5,18 +5,25 @@
 import Foundation
 import CoreGraphics
 
-/// A direct-touch sequence, from the first finger down to the last one up.
-/// Input positions are centroids in view points, independent of the guest resolution.
+/// Relative movement has a constant sensitivity unless acceleration is enabled.
 struct PadTuning {
+    static let accelerationKey = "crate.touch.cursor.acceleration"
+    static let defaultAcceleration = false
+
+    // The external display uses the original speed curve independently of local settings.
+    static let externalDisplay = PadTuning(accelerationEnabled: true)
+
     var drag: CGFloat = 2
     var threshold: CGFloat = 2
     var cursor: CGFloat = 1
     var scroll: CGFloat = 1
+    var accelerationEnabled = PadTuning.defaultAcceleration
 
     func gain(speed: CGFloat, dragging: Bool) -> CGFloat {
         if dragging { return 1.5 * min(4, max(0.5, drag)) }
-        let acceleration = 1 + min(max((speed - 150) / 500, 0), 2)
-        return 1.5 * min(3, max(0.5, cursor)) * acceleration
+        let base = 1.5 * min(3, max(0.5, cursor))
+        guard accelerationEnabled else { return base }
+        return base * (1 + min(max((speed - 150) / 500, 0), 2))
     }
 }
 
@@ -37,6 +44,8 @@ struct PadHold: Equatable {
     }
 }
 
+/// A direct-touch sequence, from the first finger down to the last one up.
+/// Input positions are centroids in view points, independent of the guest resolution.
 struct PadGesture {
     enum Action: Equatable {
         case click(UInt32, CGPoint)

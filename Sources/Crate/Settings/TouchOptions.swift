@@ -12,6 +12,7 @@ struct TouchOptions: View {
     @AppStorage("crate.touch.speed.drag") private var drag = 2.0
     @AppStorage("crate.touch.threshold") private var threshold = 2.0
     @AppStorage("crate.touch.speed.cursor") private var cursor = 1.0
+    @AppStorage(PadTuning.accelerationKey) private var accelerationEnabled = PadTuning.defaultAcceleration
     @AppStorage("crate.touch.speed.scroll") private var scroll = 1.0
     @AppStorage("crate.touch.vertical") private var vertical = false
     @AppStorage("crate.touch.opacity") private var opacity = 0.4
@@ -63,11 +64,13 @@ struct TouchOptions: View {
 
             Section {
                 speed("Pointer Speed", value: $cursor, maximum: 3)
+                Toggle("Pointer Acceleration", isOn: $accelerationEnabled)
+                    .accessibilityIdentifier(PadTuning.accelerationKey)
                 speed("Two-Finger Scrolling", value: $scroll, maximum: 3)
             } header: {
                 Label("Motion", systemImage: "cursorarrow")
             } footer: {
-                Text("Pointer speed applies in trackpad mode. Move the pointer with one finger and scroll with two.")
+                Text("In local trackpad mode, turn on acceleration to move the pointer farther with faster swipes. Leave it off for consistent travel at any speed. Scrolling and three-finger drag have separate settings.")
             }
 
             Button("Reset Touch Controls") {
@@ -78,6 +81,7 @@ struct TouchOptions: View {
                 drag = 2
                 threshold = 2
                 cursor = 1
+                accelerationEnabled = PadTuning.defaultAcceleration
                 scroll = 1
                 panelOrder = PanelConfiguration.standard
                 panelSize = PanelConfiguration.defaultSize

@@ -34,6 +34,7 @@ struct DisplayView: UIViewRepresentable {
     @AppStorage("crate.touch.speed.drag") private var drag = 2.0
     @AppStorage("crate.touch.threshold") private var threshold = 2.0
     @AppStorage("crate.touch.speed.cursor") private var cursor = 1.0
+    @AppStorage(PadTuning.accelerationKey) private var accelerationEnabled = PadTuning.defaultAcceleration
     @AppStorage("crate.touch.speed.scroll") private var scroll = 1.0
     /// Set once the first frame is on screen.
     @Binding var hasPicture: Bool
@@ -76,7 +77,8 @@ struct DisplayView: UIViewRepresentable {
         view.setMode(external: bridge.isShownExternally, local: localPad)
         view.hold = PadHold(enabled: holdEnabled, delayMS: holdDelay)
         view.tuning = PadTuning(drag: CGFloat(drag), threshold: CGFloat(threshold),
-                                cursor: CGFloat(cursor), scroll: CGFloat(scroll))
+                                cursor: CGFloat(cursor), scroll: CGFloat(scroll),
+                                accelerationEnabled: accelerationEnabled)
         view.openRegion = openRegion
         view.showsPaste = pasteEnabled
         view.keysTop = keysTop
@@ -455,13 +457,12 @@ struct DisplayView: UIViewRepresentable {
             press(0)
         }
 
-        /// The pointer moved by a finger's `moved` points, going `speed`
-        /// points a second: a guest pixel and a half a point, up to three
-        /// times that when the finger flicks, so a slow move is precise and a
-        /// quick one crosses the screen.
+        /// Convert view points into guest pixels. Only local trackpad gestures
+        /// use the user's pointer speed and acceleration settings.
         private func nudge(by moved: CGPoint, speed: CGFloat, dragging: Bool = false) {
             let screen = imageSize.width > 0 ? imageSize : CGSize(width: 1920, height: 1080)
-            let gain = (usesPadGestures ? tuning : PadTuning()).gain(speed: speed, dragging: dragging)
+            let motion = usesPadGestures ? tuning : PadTuning.externalDisplay
+            let gain = motion.gain(speed: speed, dragging: dragging)
             let at = bridge.pointerPosition
             bridge.pointer(x: at.x + moved.x * gain / screen.width,
                            y: at.y + moved.y * gain / screen.height, buttons: pressed)
