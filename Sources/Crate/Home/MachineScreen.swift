@@ -230,7 +230,7 @@ struct MachineScreen: View {
             withAnimation { fullScreen = false }
         }
         if showing == .display {
-            Button(showsKeyboard ? "Hide Keyboard" : "Show Keyboard",
+            Button(showsKeyboard ? String(localized: "Hide Keyboard") : String(localized: "Show Keyboard"),
                    systemImage: showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
                 showsKeyboard.toggle()
             }
@@ -279,7 +279,7 @@ struct MachineScreen: View {
                             .strokeBorder(.white.opacity(0.9), lineWidth: 2)
                     }
                     .shadow(radius: 8)
-                Text(shot.saved ? "Saved to Photos" : "Tap to Share")
+                Text(shot.saved ? String(localized: "Saved to Photos") : String(localized: "Tap to Share"))
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -289,7 +289,7 @@ struct MachineScreen: View {
         .buttonStyle(.plain)
         .padding(16)
         .transition(.move(edge: thumbnailOnTrailing ? .trailing : .leading).combined(with: .opacity))
-        .accessibilityLabel(shot.saved ? "Screenshot, saved to Photos. Share" : "Screenshot. Share")
+        .accessibilityLabel(shot.saved ? String(localized: "Screenshot, saved to Photos. Share") : String(localized: "Screenshot. Share"))
     }
 
     /// On while `view` shows; turning it on shows it.
@@ -366,7 +366,7 @@ struct MachineScreen: View {
             if !hasPicture {
                 VStack(spacing: 12) {
                     ProgressView().controlSize(.large)
-                    Text(isRestarting ? "Restarting \(machine.name)…" : "Starting the desktop…")
+                    Text(isRestarting ? String(localized: "Restarting \(machine.name)…") : String(localized: "Starting the desktop…"))
                         .font(.headline)
                     Text("The terminal shows the boot.")
                         .font(.subheadline)

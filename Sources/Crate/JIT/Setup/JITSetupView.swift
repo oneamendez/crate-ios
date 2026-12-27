@@ -70,12 +70,12 @@ struct JITSetupView: View {
 
     private var pairingSection: some View {
         Section {
-            StepStatus(title: "This iPhone", done: setup.hasPairingFile,
-                       status: setup.hasPairingFile ? "Paired" : "Not Paired")
+            StepStatus(title: String(localized: "This iPhone"), done: setup.hasPairingFile,
+                       status: setup.hasPairingFile ? String(localized: "Paired") : String(localized: "Not Paired"))
             switch setup.pairing {
             case .idle:
                 if setup.canPairOnDevice {
-                    Button(setup.hasPairingFile ? "Pair Again" : "Pair This iPhone", systemImage: "link") {
+                    Button(setup.hasPairingFile ? String(localized: "Pair Again") : String(localized: "Pair This iPhone"), systemImage: "link") {
                         setup.startPairing()
                     }
                 }
@@ -143,13 +143,13 @@ struct JITSetupView: View {
     private var pairingFooter: String {
         switch setup.pairing {
         case .showing(let code, true):
-            return "Settings is asking for the code. Type \(PairingCodePictureInPicture.spaced(code)) there, then come back."
+            return String(localized: "Settings is asking for the code. Type \(PairingCodePictureInPicture.spaced(code)) there, then come back.")
         case .showing:
-            return "In Settings, go to Privacy & Security, then Developer Mode, tap Pair with crate, and type this code. It stays on screen over Settings."
+            return String(localized: "In Settings, go to Privacy & Security, then Developer Mode, tap Pair with crate, and type this code. It stays on screen over Settings.")
         default:
             return setup.canPairOnDevice
-                ? "crate pairs with this iPhone itself, so no computer is needed. A pairing file from StikDebug, idevice_pair or iloader works too."
-                : "Pairing on the iPhone needs iOS 27. Make a pairing file on a computer with idevice_pair or iloader, then pick it here."
+                ? String(localized: "crate pairs with this iPhone itself, so no computer is needed. A pairing file from StikDebug, idevice_pair or iloader works too.")
+                : String(localized: "Pairing on the iPhone needs iOS 27. Make a pairing file on a computer with idevice_pair or iloader, then pick it here.")
         }
     }
 
@@ -159,7 +159,7 @@ struct JITSetupView: View {
         Section {
             StepStatus(title: "LocalDevVPN", done: setup.tunnel == .up, status: tunnelStatus)
             if setup.tunnel != .up {
-                Button(LocalDevVPN.isInstalled ? "Connect LocalDevVPN" : "Get LocalDevVPN",
+                Button(LocalDevVPN.isInstalled ? String(localized: "Connect LocalDevVPN") : String(localized: "Get LocalDevVPN"),
                        systemImage: "network.badge.shield.half.filled") {
                     setup.connectVPN()
                 }
@@ -172,17 +172,17 @@ struct JITSetupView: View {
             Text("2. Connect")
         } footer: {
             Text(setup.tunnel == .localNetworkDenied
-                 ? "crate needs Local Network access to reach LocalDevVPN. Turn it on in Settings > Privacy & Security > Local Network."
-                 : "LocalDevVPN, free on the App Store, lets crate reach this iPhone's own debugging service. Without Wi-Fi, turn on cellular data, connect it, then turn on Airplane Mode.")
+                 ? String(localized: "crate needs Local Network access to reach LocalDevVPN. Turn it on in Settings > Privacy & Security > Local Network.")
+                 : String(localized: "LocalDevVPN, free on the App Store, lets crate reach this iPhone's own debugging service. Without Wi-Fi, turn on cellular data, connect it, then turn on Airplane Mode."))
         }
     }
 
     private var tunnelStatus: String {
         switch setup.tunnel {
-        case nil: "Checking…"
-        case .up: "Connected"
-        case .localNetworkDenied: "Local Network Off"
-        case .down: "Not Connected"
+        case nil: String(localized: "Checking…")
+        case .up: String(localized: "Connected")
+        case .localNetworkDenied: String(localized: "Local Network Off")
+        case .down: String(localized: "Not Connected")
         }
     }
 
@@ -192,7 +192,7 @@ struct JITSetupView: View {
         Section {
             switch setup.preparation {
             case .idle:
-                StepStatus(title: "Developer Disk Image", done: false, status: "Not Checked")
+                StepStatus(title: String(localized: "Developer Disk Image"), done: false, status: String(localized: "Not Checked"))
                 Button("Prepare Now", systemImage: "externaldrive.badge.checkmark") { setup.prepare() }
                     // One helper at a time: not while JIT is being turned on,
                     // at launch say, which mounts the disk image itself.
@@ -204,9 +204,9 @@ struct JITSetupView: View {
                     ProgressView()
                 }
             case .ready:
-                StepStatus(title: "Developer Disk Image", done: true, status: "Ready")
+                StepStatus(title: String(localized: "Developer Disk Image"), done: true, status: String(localized: "Ready"))
             case .failed(let message):
-                StepStatus(title: "Developer Disk Image", done: false, status: "Didn't Work")
+                StepStatus(title: String(localized: "Developer Disk Image"), done: false, status: String(localized: "Didn't Work"))
                 Text(message)
                     .foregroundStyle(.orange)
                 Button("Try Again", systemImage: "arrow.clockwise") { setup.prepare() }

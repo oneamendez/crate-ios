@@ -69,9 +69,9 @@ struct MachineSettingsSheet: View {
     /// The guest learns its memory as it boots, so a change waits for the next
     /// start: a running VM keeps what it started with.
     private var memoryFooter: String {
-        var text = "The most memory the VM may use. A change applies the next time the VM starts."
+        var text = String(localized: "The most memory the VM may use. A change applies the next time the VM starts.")
         if let limit = MemoryReport().limit, UInt64(current.memoryGB) << 30 > limit {
-            text += " crate can only claim \(Format.memory(limit)) on this \(UIDevice.current.localizedModel), so the VM gets less."
+            text += String(localized: " crate can only claim \(Format.memory(limit)) on this \(UIDevice.current.localizedModel), so the VM gets less.")
         }
         return text
     }
@@ -89,9 +89,9 @@ struct MachineSettingsSheet: View {
     // MARK: - Graphics
 
     private var venusFooter: String {
-        var text = "Vulkan apps in the VM, such as games and Blender, draw on the GPU. Off, they draw on the CPU, much more slowly. The desktop uses the GPU either way. A change applies the next time the VM starts."
+        var text = String(localized: "Vulkan apps in the VM, such as games and Blender, draw on the GPU. Off, they draw on the CPU, much more slowly. The desktop uses the GPU either way. A change applies the next time the VM starts.")
         if !Machine.venusByDefault(imageID: current.imageID) {
-            text += " It starts off for Debian 13, whose Vulkan can't show a window this way."
+            text += String(localized: " It starts off for Debian 13, whose Vulkan can't show a window this way.")
         }
         return text
     }

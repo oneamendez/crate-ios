@@ -13,9 +13,9 @@ enum AppTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .home: "Home"
-        case .install: "Install"
-        case .settings: "Settings"
+        case .home: String(localized: "Home")
+        case .install: String(localized: "Install")
+        case .settings: String(localized: "Settings")
         }
     }
 

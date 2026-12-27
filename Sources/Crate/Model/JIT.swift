@@ -13,7 +13,7 @@ enum JITMethod: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .builtInStikJIT: "Built-in StikJIT"
+        case .builtInStikJIT: String(localized: "Built-in StikJIT")
         case .stikDebug: "StikDebug"
         }
     }
