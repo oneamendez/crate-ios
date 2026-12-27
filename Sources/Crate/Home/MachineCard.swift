@@ -219,7 +219,8 @@ struct MachineSpecs: View {
 
     var body: some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
-            SpecTile(title: "CPUs", systemImage: "cpu", value: "\(machine.cpuCount) cores")
+            SpecTile(title: "CPUs", systemImage: "cpu",
+                     value: machine.virtualCPUCount == 1 ? "1 core" : "\(machine.virtualCPUCount) cores")
             SpecTile(title: "Memory", systemImage: "memorychip", value: "\(machine.memoryGB) GB")
             SpecTile(title: "Disk", systemImage: "internaldrive",
                      value: "\(machine.diskUsedGB.formatted(.number.precision(.fractionLength(1)))) of \(machine.diskGB) GB")
@@ -237,7 +238,7 @@ struct MachineSpecLine: View {
     let machine: Machine
 
     var body: some View {
-        Text("\(Image(systemName: "cpu")) \(machine.cpuCount)   \(Image(systemName: "memorychip")) \(machine.memoryGB) GB   \(Image(systemName: "internaldrive")) \(machine.diskGB) GB   \(Image(systemName: "macwindow")) \(machine.desktop)")
+        Text("\(Image(systemName: "cpu")) \(machine.virtualCPUCount)   \(Image(systemName: "memorychip")) \(machine.memoryGB) GB   \(Image(systemName: "internaldrive")) \(machine.diskGB) GB   \(Image(systemName: "macwindow")) \(machine.desktop)")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .lineLimit(2)
