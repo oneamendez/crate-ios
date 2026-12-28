@@ -23,6 +23,11 @@ struct SettingsScreen: View {
         NavigationStack {
             Form {
                 jitSection
+                Section {
+                    NavigationLink { TouchOptions() } label: {
+                        Label("Touch Controls", systemImage: "hand.draw")
+                    }
+                }
                 memorySection
                 graphicsSection
                 logsSection

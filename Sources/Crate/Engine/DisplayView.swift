@@ -14,6 +14,10 @@ import UIKit
 /// Typing comes from iOS's keyboard (`showsKeyboard`), with a row of extra keys
 /// above it (DisplayKeyBar), or a hardware one, as Linux key codes.
 ///
+/// In local trackpad mode a one-finger swipe moves the pointer, a short
+/// tap clicks, two fingers scroll or right-click and three fingers drag.
+/// An optional one-finger hold presses the left button at the pointer.
+///
 /// While an external display shows the screen (ExternalDisplay), this view is
 /// a trackpad for the pointer there instead, as a laptop's is: one finger moves
 /// it, a tap clicks, two fingers tapped click the right button or dragged
@@ -21,7 +25,17 @@ import UIKit
 /// pointer across the display as it moves across the view.
 struct DisplayView: UIViewRepresentable {
     let bridge: DisplayBridge
+    let guestPaste: GuestPaste
+    @AppStorage("crate.touch.keyboard.paste") private var pasteEnabled = false
     @Binding var showsKeyboard: Bool
+    var localPad: Bool
+    @AppStorage(PadHold.enabledKey) private var holdEnabled = false
+    @AppStorage(PadHold.delayKey) private var holdDelay = PadHold.defaultDelay
+    @AppStorage("crate.touch.speed.drag") private var drag = 2.0
+    @AppStorage("crate.touch.threshold") private var threshold = 2.0
+    @AppStorage("crate.touch.speed.cursor") private var cursor = 1.0
+    @AppStorage(PadTuning.accelerationKey) private var accelerationEnabled = PadTuning.defaultAcceleration
+    @AppStorage("crate.touch.speed.scroll") private var scroll = 1.0
     /// Set once the first frame is on screen.
     @Binding var hasPicture: Bool
     /// Where in the view the picture goes, when not all of it is open: above
@@ -30,29 +44,43 @@ struct DisplayView: UIViewRepresentable {
     /// Where the half below the fold starts, folded like that: the key bar
     /// goes there (ScreenView.keysTop).
     var keysTop: CGFloat?
+    @Binding var controlsInset: CGFloat
 
     func makeUIView(context: Context) -> ScreenView {
         let view = ScreenView(bridge: bridge)
+        view.guestPaste = guestPaste
         view.onKeyboardHidden = { showsKeyboard = false }
+        let inset = $controlsInset
+        view.onControlsInset = { if inset.wrappedValue != $0 { inset.wrappedValue = $0 } }
         let hasPicture = $hasPicture
         // No screen is the VM stopping, which MachineScreen shows in place
         // of this view, or starting again after its guest restarted: black
         // until the new boot draws.
         bridge.connect(.app) { [weak view] image in
             guard let image else {
+                view?.guestPaste?.cancelPaste()
                 view?.clear()
                 return
             }
             view?.show(image)
             if !hasPicture.wrappedValue { hasPicture.wrappedValue = true }
         }
-        view.isTrackpad = bridge.isShownExternally
-        bridge.onExternalChange = { [weak view] shown in view?.isTrackpad = shown }
+        view.setMode(external: bridge.isShownExternally, local: localPad)
+        bridge.onExternalChange = { [weak view] shown in
+            guard let view else { return }
+            view.setMode(external: shown, local: view.localPad)
+        }
         return view
     }
 
     func updateUIView(_ view: ScreenView, context: Context) {
+        view.setMode(external: bridge.isShownExternally, local: localPad)
+        view.hold = PadHold(enabled: holdEnabled, delayMS: holdDelay)
+        view.tuning = PadTuning(drag: CGFloat(drag), threshold: CGFloat(threshold),
+                                cursor: CGFloat(cursor), scroll: CGFloat(scroll),
+                                accelerationEnabled: accelerationEnabled)
         view.openRegion = openRegion
+        view.showsPaste = pasteEnabled
         view.keysTop = keysTop
         if showsKeyboard, !view.isFirstResponder {
             view.becomeFirstResponder()
@@ -63,14 +91,43 @@ struct DisplayView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ view: ScreenView, coordinator: ()) {
+        view.guestPaste?.cancelPaste()
+        view.guestPaste = nil
+        view.endTouchInput()
+        view.onControlsInset = nil
         view.bridge.disconnect(.app)
     }
 
     final class ScreenView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
         let bridge: DisplayBridge
+        weak var guestPaste: GuestPaste?
+        var showsPaste = false {
+            didSet {
+                guard oldValue != showsPaste else { return }
+                accessoryBar.showsPaste = showsPaste
+                foldBar.showsPaste = showsPaste
+            }
+        }
         var onKeyboardHidden: (() -> Void)?
+        var onControlsInset: ((CGFloat) -> Void)?
+        private var lastControlsInset: CGFloat = 0
+
+        // SwiftUI can report the moving top of an undocked keyboard as a
+        // safe-area edge. Publish only settled, bottom-attached obstructions.
+        private func updateControlsInset() {
+            guard !bounds.isEmpty, keyboardSettled || keyboardOnScreen == nil else { return }
+            let inset = KeyboardViewport.bottomInset(in: bounds, keyboard: keyboardRect, accessory: accessoryRect)
+            guard lastControlsInset != inset else { return }
+            lastControlsInset = inset
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lastControlsInset == inset else { return }
+                self.onControlsInset?(inset)
+            }
+        }
         private var imageSize = CGSize.zero
         private var scrollCarry = CGPoint.zero
+        private var padScroll = PadScroll()
+        private var scrollWake: Task<Void, Never>?
         /// The buttons the guest last heard were down, which the pointer
         /// keeps as it moves: a wheel turned mid-drag doesn't let go.
         private var pressed: UInt32 = 0
@@ -85,42 +142,63 @@ struct DisplayView: UIViewRepresentable {
         private lazy var pointerInteraction = UIPointerInteraction(delegate: self)
         /// The VM's screen, placed at screenRect.
         private let picture = CALayer()
-        /// How much of the view's bottom the on-screen keyboard covers.
-        private var keyboardOverlap: CGFloat = 0
+        /// Retain the screen coordinates so split-view resizing and window
+        /// moves can convert them again without waiting for another key event.
+        private var keyboardOnScreen: CGRect?
+        private var keyboardSettled = false
+        private var keyboardRect: CGRect? {
+            guard let frame = keyboardOnScreen, let screen = window?.windowScene?.screen else { return nil }
+            return convert(frame, from: screen.coordinateSpace)
+        }
+        private var accessoryRect: CGRect? {
+            guard keyboardSettled, keyboardOnScreen != nil, keysTop == nil, isFirstResponder,
+                  let screen = window?.windowScene?.screen,
+                  let other = accessoryBar.window, other.windowScene?.screen === screen,
+                  !accessoryBar.isHidden, !accessoryBar.bounds.isEmpty else { return nil }
+            let frame = accessoryBar.convert(accessoryBar.bounds, to: screen.coordinateSpace)
+            return convert(frame, from: screen.coordinateSpace)
+        }
         /// First responder while the on-screen keyboard is down, for a
         /// hardware keyboard's keys (takeHardwareKeys).
         private let keyCatcher = KeyCatcher()
-        /// Whether this is a trackpad, while an external display shows the
-        /// screen: the picture goes from here, the pointer is moved by how far
-        /// a finger moves rather than to where it is, and a tap clicks where
-        /// the pointer is.
-        var isTrackpad = false {
-            didSet {
-                guard isTrackpad != oldValue else { return }
-                AppLog.write("display: \(isTrackpad ? "a trackpad for the external display" : "the screen again")")
-                // A drag the change cuts short lets go, and a finger already
-                // down starts again: a trackpad move doesn't go on as a drag
-                // across the picture, nor a drag as a trackpad move.
-                if pressed != 0 { press(0) }
-                for gesture in fingerGestures where gesture.state == .began || gesture.state == .changed {
-                    gesture.isEnabled = false
-                    gesture.isEnabled = true
-                }
-                twoFingerTap.isEnabled = isTrackpad
-                // Where the mouse was is in the other way of mapping the view.
-                mouse = nil
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                placePicture()
-                CATransaction.commit()
+        private(set) var localPad = false
+        private var externalPad = false
+        func setMode(external: Bool, local: Bool) {
+            guard external != externalPad || local != localPad else { return }
+            endTouchInput()
+            // Cancel UIKit's old touch sequence before changing coordinate spaces.
+            for gesture in fingerGestures {
+                gesture.isEnabled = false
+                gesture.isEnabled = true
             }
+            localPad = local
+            externalPad = external
+            twoFingerTap.isEnabled = external
+            mouse = nil
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            placePicture()
+            CATransaction.commit()
         }
+
+        fileprivate var usesPadGestures: Bool { localPad && !externalPad }
+        private var isTrackpad: Bool { externalPad || localPad }
         /// What a finger drives, so a change of mode can stop what's going on.
         private var fingerGestures: [UIGestureRecognizer] = []
         /// Where a finger held for a drag last was, on the trackpad.
         private var dragFrom = CGPoint.zero
         /// The trackpad's right click; only on while this is one.
         private let twoFingerTap = UITapGestureRecognizer()
+        var tuning = PadTuning()
+        var hold = PadHold() {
+            didSet {
+                if oldValue != hold && !contacts.isEmpty { endTouchInput() }
+            }
+        }
+        private var holdWake: Task<Void, Never>?
+        private var padGesture = PadGesture()
+        private var contacts = Set<UITouch>()
+        private var draining = false
         /// What shows on the view while it's a trackpad.
         private let surface = TrackpadSurface()
         /// See DisplayView.openRegion. The picture moves as the iPhone folds,
@@ -193,8 +271,16 @@ struct DisplayView: UIViewRepresentable {
             addInteraction(pointerInteraction)
 
             let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(endTouchInput),
+                               name: UIApplication.willResignActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(endTouchInput),
+                               name: UIScene.willDeactivateNotification, object: nil)
             center.addObserver(self, selector: #selector(keyboardWillChange),
                                name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+            center.addObserver(self, selector: #selector(keyboardDidChange),
+                               name: UIResponder.keyboardDidChangeFrameNotification, object: nil)
+            center.addObserver(self, selector: #selector(keyboardDidChange),
+                               name: UIResponder.keyboardDidShowNotification, object: nil)
             center.addObserver(self, selector: #selector(keyboardWillHide),
                                name: UIResponder.keyboardWillHideNotification, object: nil)
             center.addObserver(self, selector: #selector(keyboardDidHide),
@@ -205,6 +291,7 @@ struct DisplayView: UIViewRepresentable {
         required init?(coder: NSCoder) { fatalError() }
 
         func clear() {
+            endTouchInput()
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             picture.contents = nil
@@ -227,8 +314,8 @@ struct DisplayView: UIViewRepresentable {
         /// hides (pointerInteraction(_:regionFor:defaultRegion:)).
         private func placePicture() {
             picture.frame = screenRect
-            picture.isHidden = isTrackpad
-            surface.isHidden = !isTrackpad
+            picture.isHidden = externalPad
+            surface.isHidden = !externalPad
             surface.frame = surfaceRect
             pointerInteraction.invalidate()
         }
@@ -238,9 +325,8 @@ struct DisplayView: UIViewRepresentable {
         private var surfaceRect: CGRect {
             var region = (openRegion.map { $0.intersection(bounds) } ?? bounds)
                 .inset(by: safeAreaInsets)
-            if keyboardOverlap > 0 {
-                region.size.height = max(0, min(region.maxY, bounds.height - keyboardOverlap) - region.minY)
-            }
+            let inset = KeyboardViewport.bottomInset(in: region, keyboard: keyboardRect, accessory: accessoryRect)
+            region.size.height -= inset
             return region.insetBy(dx: 12, dy: 12)
         }
 
@@ -255,7 +341,8 @@ struct DisplayView: UIViewRepresentable {
             placePicture()
             CATransaction.commit()
             placeFoldBar()
-            if keyboardOverlap == 0 { fit() }
+            updateControlsInset()
+            if keyboardOnScreen == nil { fit() }
         }
 
         /// The guest's desktop takes the shape of where the picture goes: the
@@ -268,48 +355,64 @@ struct DisplayView: UIViewRepresentable {
             }
         }
 
-        /// The keyboard came up or changed size: the picture moves clear of it.
+        /// Measure the extra keys only after UIKit has finished moving them.
+        /// On the way up their current position still belongs to the old frame.
         @objc private func keyboardWillChange(_ note: Notification) {
-            guard let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
-                  let screen = window?.windowScene?.screen else { return }
-            let frame = convert(end, from: screen.coordinateSpace)
-            moveClearOfKeyboard(max(0, bounds.maxY - frame.minY), note)
+            updateKeyboard(note, settled: false)
+        }
+
+        @objc private func keyboardDidChange(_ note: Notification) {
+            updateKeyboard(note, settled: true)
+        }
+
+        private func updateKeyboard(_ note: Notification, settled: Bool) {
+            guard let screen = window?.windowScene?.screen,
+                  let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+                  isFirstResponder || keyboardOnScreen != nil else { return }
+            if let source = note.object as? UIScreen, source !== screen { return }
+            keyboardOnScreen = end
+            keyboardSettled = settled
+            moveClearOfKeyboard(settled ? nil : note)
+            if settled { updateControlsInset() }
         }
 
         @objc private func keyboardWillHide(_ note: Notification) {
-            moveClearOfKeyboard(0, note)
+            guard keyboardOnScreen != nil else { return }
+            if let source = note.object as? UIScreen, source !== window?.windowScene?.screen { return }
+            keyboardOnScreen = nil
+            keyboardSettled = false
+            moveClearOfKeyboard(note)
         }
 
         /// The size it's laid out at now, in case the iPhone turned meanwhile.
-        @objc private func keyboardDidHide() {
+        @objc private func keyboardDidHide(_ note: Notification) {
+            if let source = note.object as? UIScreen, source !== window?.windowScene?.screen { return }
+            keyboardOnScreen = nil
+            keyboardSettled = false
+            moveClearOfKeyboard(nil)
+            updateControlsInset()
             fit()
         }
 
-        private func moveClearOfKeyboard(_ overlap: CGFloat, _ note: Notification) {
-            guard overlap != keyboardOverlap else { return }
-            keyboardOverlap = overlap
-            let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+        private func moveClearOfKeyboard(_ note: Notification?) {
             CATransaction.begin()
-            CATransaction.setAnimationDuration(duration)
+            if let duration = note?.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double,
+               duration > 0 {
+                CATransaction.setAnimationDuration(duration)
+            } else {
+                CATransaction.setDisableActions(true)
+            }
             placePicture()
             CATransaction.commit()
         }
 
         // MARK: Touch as the tablet
 
-        /// Where the screen sits in the view: scaled to fit the open region
-        /// (all of the view, or the part above the fold) and centred in it, or
-        /// with the keyboard up, centred in what the keyboard leaves showing
-        /// (at the top, if it's taller than that), at the same size.
+        /// Only scale the layer. DisplayBridge.fit continues to see the full view.
         private var screenRect: CGRect {
             let region = openRegion.map { $0.intersection(bounds) } ?? bounds
-            guard imageSize.width > 0, imageSize.height > 0, !region.isEmpty else { return bounds }
-            let scale = min(region.width / imageSize.width, region.height / imageSize.height)
-            let size = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
-            let bottom = keyboardOverlap > 0 ? min(region.maxY, bounds.height - keyboardOverlap) : region.maxY
-            let open = bottom - region.minY
-            let y = region.minY + max(0, (open - size.height) / 2)
-            return CGRect(x: region.midX - size.width / 2, y: y, width: size.width, height: size.height)
+            guard !region.isEmpty else { return bounds }
+            return KeyboardViewport.picture(imageSize, in: region, keyboard: keyboardRect, accessory: accessoryRect)
         }
 
         private func point(_ recognizer: UIGestureRecognizer, buttons: UInt32) {
@@ -324,6 +427,7 @@ struct DisplayView: UIViewRepresentable {
         private func move(to location: CGPoint, buttons: UInt32? = nil) {
             if let buttons { pressed = buttons }
             let area = pointerArea
+            guard !area.isEmpty else { return }
             bridge.pointer(x: (location.x - area.minX) / area.width,
                            y: (location.y - area.minY) / area.height, buttons: pressed)
         }
@@ -332,7 +436,9 @@ struct DisplayView: UIViewRepresentable {
         /// trackpad, where there's none, all of the view, so a mouse reaches
         /// every corner of the external display's screen.
         private var pointerArea: CGRect {
-            isTrackpad ? bounds : screenRect
+            if externalPad { return bounds }
+            if let visible = picture.presentation()?.frame, !visible.isEmpty { return visible }
+            return picture.frame
         }
 
         // MARK: Touch as a trackpad
@@ -351,16 +457,163 @@ struct DisplayView: UIViewRepresentable {
             press(0)
         }
 
-        /// The pointer moved by a finger's `moved` points, going `speed`
-        /// points a second: a guest pixel and a half a point, up to three
-        /// times that when the finger flicks, so a slow move is precise and a
-        /// quick one crosses the screen.
-        private func nudge(by moved: CGPoint, speed: CGFloat) {
+        /// Convert view points into guest pixels. Only local trackpad gestures
+        /// use the user's pointer speed and acceleration settings.
+        private func nudge(by moved: CGPoint, speed: CGFloat, dragging: Bool = false) {
             let screen = imageSize.width > 0 ? imageSize : CGSize(width: 1920, height: 1080)
-            let gain = 1.5 * (1 + min(max((speed - 150) / 500, 0), 2))
+            let motion = usesPadGestures ? tuning : PadTuning.externalDisplay
+            let gain = motion.gain(speed: speed, dragging: dragging)
             let at = bridge.pointerPosition
             bridge.pointer(x: at.x + moved.x * gain / screen.width,
                            y: at.y + moved.y * gain / screen.height, buttons: pressed)
+        }
+
+        // A single owner for local trackpad touches. The system mouse, stylus and
+        // scroll-wheel recognizers continue to handle their own input types.
+        private var centroid: CGPoint {
+            guard !contacts.isEmpty else { return .zero }
+            var sum = CGPoint.zero
+            for contact in contacts {
+                let p = contact.location(in: self)
+                sum.x += p.x
+                sum.y += p.y
+            }
+            return CGPoint(x: sum.x / CGFloat(contacts.count), y: sum.y / CGFloat(contacts.count))
+        }
+
+        private func applyPad(_ actions: [PadGesture.Action]) {
+            for action in actions {
+                switch action {
+                case let .click(button, point):
+                    if !isTrackpad { move(to: point, buttons: 0) }
+                    clickAtPointer(button)
+                case let .move(delta, speed):
+                    nudge(by: delta, speed: speed, dragging: contacts.count == 3)
+                case let .scroll(delta, first, origin):
+                    if first {
+                        cancelPadScroll()
+                        if !isTrackpad { move(to: origin, buttons: 0) }
+                    }
+                    padScroll.add(delta, tuning: tuning, at: CACurrentMediaTime())
+                    deliverPadScroll()
+                case let .down(origin):
+                    if isTrackpad { press(1) }
+                    else { move(to: origin, buttons: 1) }
+                case let .absolute(point):
+                    move(to: point, buttons: 1)
+                case .up:
+                    press(0)
+                }
+            }
+        }
+
+        /// Send one tick immediately if due. Schedule a single wake only
+        /// when an entire additional notch is waiting. No idle timer.
+        private func deliverPadScroll() {
+            let now = CACurrentMediaTime()
+            if let step = padScroll.take(at: now) {
+                bridge.scroll(dx: step.dx, dy: step.dy)
+            }
+            guard let delay = padScroll.delay(at: now) else {
+                scrollWake?.cancel()
+                scrollWake = nil
+                return
+            }
+            guard scrollWake == nil else { return }
+            scrollWake = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.scrollWake = nil
+                self.deliverPadScroll()
+            }
+        }
+
+        private func cancelPadScroll() {
+            scrollWake?.cancel()
+            scrollWake = nil
+            padScroll.cancel()
+        }
+
+        private func cancelHoldWake() {
+            holdWake?.cancel()
+            holdWake = nil
+        }
+
+        // A still finger generates no move events. Wake once at the deadline;
+        // never restart the delay for small changes in the touch centroid.
+        private func scheduleHold() {
+            cancelHoldWake()
+            guard let deadline = padGesture.holdDeadline else { return }
+            holdWake = Task { @MainActor [weak self] in
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if remaining > 0 {
+                    do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+                }
+                guard let self, !Task.isCancelled,
+                      self.padGesture.holdDeadline == deadline,
+                      self.contacts.count == 1, !self.draining else { return }
+                self.holdWake = nil
+                let actions = self.padGesture.fireHold(at: deadline)
+                self.applyPad(actions)
+            }
+        }
+
+        @objc func endTouchInput() {
+            cancelHoldWake()
+            cancelPadScroll()
+            let actions = padGesture.cancel()
+            contacts.removeAll()
+            draining = false
+            applyPad(actions)
+            if pressed != 0 { press(0) }
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard usesPadGestures else { return }
+            let incoming = touches.filter { $0.type == .direct && !($0.view?.isDescendant(of: foldBar) ?? false) }
+            guard !incoming.isEmpty else { return }
+            contacts.formUnion(incoming)
+            if contacts.count != 2 { cancelPadScroll() }
+            guard !draining else { return }
+            takeHardwareKeys()
+            let point = centroid
+            let actions = padGesture.add(count: contacts.count, at: point,
+                                         time: event?.timestamp ?? ProcessInfo.processInfo.systemUptime,
+                                         trackpad: isTrackpad, hold: hold)
+            scheduleHold()
+            applyPad(actions)
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard !draining, !contacts.isDisjoint(with: touches) else { return }
+            let point = centroid
+            let actions = padGesture.move(to: point, time: event?.timestamp ?? ProcessInfo.processInfo.systemUptime, tuning: tuning)
+            if holdWake != nil && padGesture.holdDeadline == nil { cancelHoldWake() }
+            applyPad(actions)
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard !contacts.isDisjoint(with: touches) else { return }
+            cancelHoldWake()
+            cancelPadScroll()
+            contacts.subtract(touches)
+            if draining {
+                if contacts.isEmpty { draining = false }
+                return
+            }
+            let actions = padGesture.lift(remaining: contacts.count,
+                                          time: event?.timestamp ?? ProcessInfo.processInfo.systemUptime)
+            applyPad(actions)
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard !contacts.isDisjoint(with: touches) else { return }
+            cancelHoldWake()
+            cancelPadScroll()
+            contacts.subtract(touches)
+            draining = !contacts.isEmpty
+            let actions = padGesture.cancel()
+            applyPad(actions)
         }
 
         @objc private func twoFingerTapped(_ recognizer: UITapGestureRecognizer) {
@@ -486,8 +739,7 @@ struct DisplayView: UIViewRepresentable {
             }
         }
 
-        /// A mouse's right button, or a trackpad's two-finger click, as the
-        /// long press.
+        /// A mouse's right button, or a trackpad's two-finger click.
         @objc private func rightClicked(_ recognizer: UITapGestureRecognizer) {
             click(recognizer, buttons: 2)
         }
@@ -496,12 +748,9 @@ struct DisplayView: UIViewRepresentable {
             click(recognizer, buttons: 4)
         }
 
-        /// A mouse's other buttons pressed aren't the left one held down, or a
-        /// long press: they click as themselves, and nothing else sees them.
-        /// foldBar is a subview, so the gestures would see its keys' touches
-        /// too: a held key would right-click the guest, a slid one drag.
+        /// Bypass the original recognizers only for local trackpad touches.
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            !(touch.view?.isDescendant(of: foldBar) ?? false)
+            (!usesPadGestures || touch.type != .direct) && !(touch.view?.isDescendant(of: foldBar) ?? false)
         }
 
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
@@ -519,6 +768,10 @@ struct DisplayView: UIViewRepresentable {
         private func scrollByDistance(_ recognizer: UIPanGestureRecognizer) {
             let moved = recognizer.translation(in: self)
             recognizer.setTranslation(.zero, in: self)
+            scrollBy(moved)
+        }
+
+        private func scrollBy(_ moved: CGPoint) {
             scrollCarry.x += moved.x
             scrollCarry.y += moved.y
             let notch: CGFloat = 20
@@ -546,6 +799,9 @@ struct DisplayView: UIViewRepresentable {
 
         // MARK: Keys as the keyboard
 
+        override var editingInteractionConfiguration: UIEditingInteractionConfiguration {
+            usesPadGestures ? .none : super.editingInteractionConfiguration
+        }
         override var canBecomeFirstResponder: Bool { true }
 
         /// Only a first responder gets a hardware keyboard's presses, and this
@@ -558,6 +814,11 @@ struct DisplayView: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            if window == nil {
+                endTouchInput()
+                keyboardOnScreen = nil
+                keyboardSettled = false
+            }
             takeHardwareKeys()
         }
 
@@ -575,6 +836,15 @@ struct DisplayView: UIViewRepresentable {
         private func makeKeyBar() -> DisplayKeyBar {
             let bar = DisplayKeyBar()
             bar.onKey = { [weak self] code, down in self?.bridge.key(code, down: down) }
+            bar.pasteWindow = { [weak self, weak bar] in
+                guard let self, self.isFirstResponder, self.keyBar === bar else { return nil }
+                return self.window
+            }
+            bar.onPaste = { [weak self] text in
+                guard let self, self.showsPaste, self.isFirstResponder,
+                      self.window != nil, self.imageSize != .zero else { return }
+                self.guestPaste?.typeLine(text, on: self.bridge)
+            }
             bar.onDismiss = { [weak self] in _ = self?.resignFirstResponder() }
             return bar
         }
@@ -616,7 +886,13 @@ struct DisplayView: UIViewRepresentable {
             accessoryBar.releaseAll()
             foldBar.releaseAll()
             let resigned = super.resignFirstResponder()
-            if resigned { onKeyboardHidden?() }
+            if resigned {
+                keyboardOnScreen = nil
+                keyboardSettled = false
+                updateControlsInset()
+                setNeedsLayout()
+                onKeyboardHidden?()
+            }
             placeFoldBar()
             return resigned
         }
@@ -703,6 +979,9 @@ struct DisplayView: UIViewRepresentable {
     final class KeyCatcher: UIView {
         weak var owner: ScreenView?
 
+        override var editingInteractionConfiguration: UIEditingInteractionConfiguration {
+            owner?.usesPadGestures == true ? .none : super.editingInteractionConfiguration
+        }
         override var canBecomeFirstResponder: Bool { true }
         override var next: UIResponder? { owner?.next }
 
