@@ -32,6 +32,18 @@ struct CPUSelectionChecks {
         precondition(loaded[0].virtualCPUCount == min(8, CPUSelection.device.limit))
         precondition(loaded[0].cpuCount == 8)
 
+        // A preference from a larger device must survive viewing the card.
+        var imported = loaded[0]
+        imported.cpuCount = CPUSelection.device.limit + 1
+        let card = imported.cardConfiguration
+        precondition(card.cpuCount == CPUSelection.device.limit)
+        precondition(imported.cpuCount == CPUSelection.device.limit + 1)
+        var expected = imported
+        expected.cpuCount = imported.virtualCPUCount
+        precondition(card == expected)
+        imported.cpuCount = 0
+        precondition(imported.cardConfiguration.cpuCount == 1 && imported.cpuCount == 0)
+
         first.virtualCPUCount = Int.max
         precondition(first.cpuCount == CPUSelection.device.limit)
         first.virtualCPUCount = 0

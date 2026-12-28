@@ -74,7 +74,7 @@ struct HomeScreen: View {
             LazyVStack(spacing: 20) {
                 ForEach(store.machines) { machine in
                     MachineCard(
-                        machine: machine,
+                        machine: machine.cardConfiguration,
                         onStart: { onStart(machine) },
                         onEditSettings: { editing = machine },
                         onDelete: { deleting = machine })

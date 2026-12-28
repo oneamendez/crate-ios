@@ -21,6 +21,14 @@ struct CPUSelection {
 }
 
 extension Machine {
+    /// Both card layouts show what the next boot will use. Actions on
+    /// the card still receive the original machine with its saved choice.
+    var cardConfiguration: Machine {
+        var card = self
+        card.cpuCount = virtualCPUCount
+        return card
+    }
+
     /// The count this device can offer on the next boot. Keep a saved
     /// preference intact when reading it on a device with fewer processors.
     var virtualCPUCount: Int {
