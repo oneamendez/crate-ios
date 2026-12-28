@@ -301,11 +301,11 @@ struct MachineScreen: View {
             withAnimation { fullScreen = false }
         }
         if showing == .display {
-            touchMenuItems
             Button(showsKeyboard ? "Hide Keyboard" : "Show Keyboard",
                    systemImage: showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
                 showsKeyboard.toggle()
             }
+            touchMenuItems
             screenshotButton
             Button("Terminal", systemImage: "apple.terminal") { showing = .console }
         } else {
