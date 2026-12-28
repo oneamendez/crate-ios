@@ -197,8 +197,7 @@ final class MachineRunner {
         let gpu: crate_gpu
 
         init(vm: Machine, files: GuestFiles, display: DisplayBridge) {
-            // A core left for the app and iOS.
-            cpus = max(1, min(vm.cpuCount, ProcessInfo.processInfo.activeProcessorCount - 1))
+            cpus = vm.virtualCPUCount
             memoryMiB = Self.memory(askedGB: vm.memoryGB)
             kernel = files.kernel.path
             initrd = files.initrd.path

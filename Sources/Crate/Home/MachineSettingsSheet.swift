@@ -4,8 +4,8 @@
 
 import SwiftUI
 
-/// One VM's settings, from its card's menu: its memory, whether its Vulkan
-/// uses the GPU, and on iPhone Duo how its screen sits.
+/// One VM's settings, from its card's menu: CPUs, memory, graphics
+/// and, on iPhone Duo, how its screen sits.
 struct MachineSettingsSheet: View {
     let machine: Machine
 
@@ -16,6 +16,15 @@ struct MachineSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Stepper("Virtual CPUs: \(current.virtualCPUCount)", value: cpuCount,
+                            in: 1...CPUSelection.device.limit)
+                } header: {
+                    Text("Processor")
+                } footer: {
+                    Text("Shut down the VM and start it again to apply changes. More virtual CPUs can increase power use and may slow down some workloads.")
+                }
+
                 Section {
                     Picker("Memory limit", selection: memoryGB) {
                         ForEach(memoryChoices, id: \.self) { gb in
@@ -57,6 +66,18 @@ struct MachineSettingsSheet: View {
                 }
             }
         }
+    }
+
+    // MARK: - Processor
+
+    private var cpuCount: Binding<Int> {
+        Binding(
+            get: { current.virtualCPUCount },
+            set: { count in
+                var changed = current
+                changed.virtualCPUCount = count
+                store.update(changed)
+            })
     }
 
     // MARK: - Memory
